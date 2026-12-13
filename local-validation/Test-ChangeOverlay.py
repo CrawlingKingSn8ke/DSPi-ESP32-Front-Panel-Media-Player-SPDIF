@@ -39,6 +39,7 @@ static unsigned long clockMs=100;
 static unsigned long millis(){return clockMs;}
 static bool paged=true, dspiRequestInFlight=false;
 static bool directCoreUsable(){return paged;}
+static void panelReadPagedInputNames(int){}
 static unsigned reads=0;
 static bool readDirectCoreBytes(const DspiProtocol::WireRequest &r,uint8_t *out){
   assert(dspiRequestInFlight&&r.get&&r.opcode==0x13&&r.index==0x0200&&r.address==0&&r.length==32);

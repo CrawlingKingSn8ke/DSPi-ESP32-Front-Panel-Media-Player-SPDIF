@@ -340,9 +340,14 @@ static void capabilityService(){
 }
 static String outputLabel(uint8_t out){uint8_t id=model.map.inputs+out;return id<17&&namesKnown[id]&&channelNames[id][0]?String(channelNames[id]):String("Output ")+String(out+1);}
 static String inputLabel(uint8_t in){return in<17&&namesKnown[in]&&channelNames[in][0]?String(channelNames[in]):String("Input ")+String(in+1);}
-static uint8_t aliasSourceAt(uint8_t row){for(uint8_t source=0;source<=SRC_MAX;++source)if(inputSourceAvailable(static_cast<InputSource>(source))){if(!row--)return source;}return 255;}
-static uint8_t aliasSourceCount(){uint8_t n=0;for(uint8_t source=0;source<=SRC_MAX;++source)n+=inputSourceAvailable(static_cast<InputSource>(source));return n?n:1;}
-static uint8_t availableSourceMask(){uint8_t mask=0;for(uint8_t s=0;s<=SRC_MAX;++s)if(inputSourceAvailable(static_cast<InputSource>(s)))mask|=1u<<s;return mask;}
+static uint8_t sourceLimit(){return directCoreUsable()?8:uint8_t(SRC_MAX+1);}
+static uint8_t availableSourceMask(){
+  if(directCoreUsable())return directInputMask;
+  uint8_t mask=0;for(uint8_t s=0;s<sourceLimit();++s)if(inputSourceAvailable(static_cast<InputSource>(s)))mask|=1u<<s;
+  return mask;
+}
+static uint8_t aliasSourceAt(uint8_t row){const auto mask=availableSourceMask();for(uint8_t s=0;s<8;++s)if(mask&(1u<<s)){if(!row--)return s;}return 255;}
+static uint8_t aliasSourceCount(){const auto mask=availableSourceMask();uint8_t n=0;for(uint8_t s=0;s<8;++s)if(mask&(1u<<s))++n;return n?n:1;}
 static bool readName(uint8_t id){if(id>=17||namesKnown[id])return false;Reply r=query(0x9c,id,32);if(r.status==WireStatus::Busy)return true;namesKnown[id]=true;
   if(validReply(r,32)){size_t n=0;while(n<32&&r.bytes[n])++n;PanelControls::displayName(r.bytes,r.size,channelNames[id],32,31);namesEditable[id]=n<=31&&PanelControls::validStoredName(reinterpret_cast<const char*>(r.bytes),n)&&strlen(channelNames[id])==n&&memcmp(channelNames[id],r.bytes,n)==0;}return true;}
 static const char *filterName(uint8_t type){static const char *v[]={"Off","Peaking","Low Shelf","High Shelf","Low Pass","High Pass","Notch","All Pass","All Pass 1","Low Shelf 1","High Shelf 1","Linkwitz","Low Pass 1","High Pass 1"};return type<14?v[type]:"Crossover";}
@@ -806,13 +811,32 @@ int16_t panelNameCursorOffset(){char text[32];uint16_t offset,width;PanelRuntime
 int16_t panelNameCursorWidth(){char text[32];uint16_t offset,width;PanelRuntime::namePreview(text,offset,width);return width;}
 String panelSourceLabel(uint8_t source,const String &fallback,bool shortName){using namespace PanelRuntime;
   if(directCoreUsable()){
-    const char *text=pagedSourceNames.name(source);
-    return !strcmp(pagedSourceSerial,directPagedStatus.serial)&&text[0]?String(text):fallback;
+    if(pagedSourceGeneration==directPagedWorkerGeneration&&
+       !strcmp(pagedSourceSerial,directPagedStatus.serial)&&pagedSourceNames.known(source)){
+      const char *text=pagedSourceNames.name(source);
+      return text[0]?String(text):inputSourceDisplayText(static_cast<InputSource>(source));
+    }
+    return fallback;
   }
   if(!serialKnown||source>=8)return fallback;
   if(nativeSourceNames()){const char *text=sourceNames.name(source);return text[0]?String(text):fallback;}
   // Retired ESP aliases never override DSPi names or flash briefly at boot.
   return fallback;}
+void panelReadPagedInputNames(int source){
+  using namespace PanelRuntime;
+  if(!directCoreUsable()||control.busy()||dspiRequestInFlight||wifiTransferExclusive()||
+     mediaTrackTransitionActive()||mediaPlayerPoc.seeking()||mediaPlaybackBufferLow())return;
+  if(strcmp(pagedSourceSerial,directPagedStatus.serial)||pagedSourceGeneration!=directPagedWorkerGeneration){
+    pagedSourceNames.reset();
+    memcpy(pagedSourceSerial,directPagedStatus.serial,sizeof(pagedSourceSerial));
+    pagedSourceGeneration=directPagedWorkerGeneration;
+  }
+  const uint8_t mask=source>=0&&source<8?uint8_t(1u<<source):availableSourceMask();
+  for(uint8_t i=0;i<8&&directCoreUsable();++i){
+    if((mask&(1u<<i))&&!pagedSourceNames.known(i))
+      pagedSourceNames.refresh(i,exchangeDirectSourceName,nullptr);
+  }
+}
 bool panelConsumeSourceNameChange(){using namespace PanelRuntime;bool value=sourceNameRedraw;sourceNameRedraw=false;return value;}
 uint8_t panelNextInput(uint8_t source,int direction){using namespace PanelRuntime;PanelInputMenu defaults;return (serialKnown?inputMenu:defaults).next(source,direction,availableSourceMask());}
 void panelPresetChanged(uint8_t slot){using namespace PanelRuntime;
@@ -869,6 +893,11 @@ void panelNotification(const uint8_t *payload,uint16_t bytes){using namespace Pa
 void panelPagedControlNotice(const uint8_t *payload,uint16_t bytes){
   using namespace PanelRuntime;
   if(!usingPagedAudio)return;
+  if(pagedSourceGeneration==directPagedWorkerGeneration&&
+     !strcmp(pagedSourceSerial,directPagedStatus.serial)&&
+     pagedSourceNames.notification(payload,bytes,true)){
+    sourceNameRedraw=true;return;
+  }
   const auto kind=DspiProtocol::pagedNoticeAction(payload,bytes);
   if(kind==DspiProtocol::PagedNotice::Reload){panelNotification(payload,bytes);return;}
   if(kind!=DspiProtocol::PagedNotice::Refresh||payload[1]!=2)return;
@@ -1148,19 +1177,21 @@ void servicePanelControls(){using namespace PanelRuntime;
       control=PanelControlMenus::Controller(exchange,nullptr);
       usingPagedAudio=true;serialKnown=true;
       memcpy(serial,directPagedStatus.serial,sizeof(serial));
-      pagedSourceNames.reset();
-      memcpy(pagedSourceSerial,directPagedStatus.serial,sizeof(pagedSourceSerial));
-      pagedSourceGeneration=directPagedWorkerGeneration;
+      if(strcmp(pagedSourceSerial,directPagedStatus.serial)||pagedSourceGeneration!=directPagedWorkerGeneration){
+        pagedSourceNames.reset();
+        memcpy(pagedSourceSerial,directPagedStatus.serial,sizeof(pagedSourceSerial));
+        pagedSourceGeneration=directPagedWorkerGeneration;
+      }
       model.map=directPanelAudioMap();control.map=model.map;
       loadLocal();
     }
-    const bool namePage=uiView==VIEW_MENU&&
+    const bool namePage=(uiView==VIEW_MENU||uiView==VIEW_EDIT)&&
       (menuPage==PAGE_INPUT_NAMES||menuPage==PAGE_INPUT_NAME||menuPage==PAGE_INPUT);
     if((namePage||pagedSourceNames.busy())&&!control.busy()&&!wifiTransferExclusive()&&!dspiRequestInFlight&&
        !mediaTrackTransitionActive()&&!mediaPlayerPoc.seeking()&&!mediaPlaybackBufferLow()){
       pagedSourceNames.service(millis(),!mediaPlayerPoc.active()&&!mediaPlaybackSuspended&&
         !mediaRouteRestorePending&&networkMediaGuardQuiet(),exchangeDirectSourceName,nullptr,availableSourceMask(),350);
-      if(pagedSourceNames.takeChanged()&&namePage)drawMenu();
+      if(pagedSourceNames.takeChanged()&&namePage)redrawCurrentView();
       const auto result=pagedSourceNames.takeResult();
       if(result!=SourceNames::Result::None&&namePage)showToast(result==SourceNames::Result::Confirmed?
         "DSPi name updated":result==SourceNames::Result::Changed?"Name changed - read again":"Name unconfirmed");

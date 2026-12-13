@@ -16,13 +16,14 @@ constexpr int16_t uiMin16(int16_t a, int16_t b)
 }
 
 constexpr UiListColumns uiListColumns(int16_t screenWidth,
-                                      int16_t requestedValueWidth)
+                                      int16_t requestedValueWidth,
+                                      int16_t valueLimit=140)
 {
   return UiListColumns{
     13,
     static_cast<int16_t>(screenWidth - 26 - 8 -
-                         uiMin16(requestedValueWidth, 140)),
-    uiMin16(requestedValueWidth, 140),
+                         uiMin16(requestedValueWidth, valueLimit)),
+    uiMin16(requestedValueWidth, valueLimit),
     static_cast<int16_t>(screenWidth - 13),
     8
   };

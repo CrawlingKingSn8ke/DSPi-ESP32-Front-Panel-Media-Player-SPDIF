@@ -32,6 +32,7 @@ struct Dspi {bool connected=true,muted=false,spdifNonAudio=false;float sampleRat
 DspiProtocol::CoreStatus directPagedStatus;
 DspiProtocol::PresetDirectory directPresetDirectory;
 uint32_t directPagedWorkerGeneration=0;
+uint8_t directInputMask=1;
 bool directCoreUsable(){return directPagedStatus.valid;}
 void invalidateDirectPresetDirectory(){directPresetDirectory.valid=false;}
 static unsigned pagedPresetEdits=0;
@@ -82,7 +83,7 @@ const Font &settingsListFont(){return FontMedium;}
 String presetText(){return String("P")+String(int(dspi.activePreset+1));}String inputSourceDisplayText(InputSource s){return String("Source ")+String(int(s));}String presetListLabel(uint8_t s){return String("P")+String(int(s+1));}bool inputSourceAvailable(InputSource s){return s<=SRC_MAX;}
 String presetName(uint8_t){return "Original";} // Match the sketch's existing global API.
 unsigned nowMs=1000;unsigned long millis(){return nowMs;}
-String lastToast;void showToast(const String &s){lastToast=s;}void drawMenu(){}void enterPage(MenuPage p){menuPage=p;menuIndex=0;editActive=false;uiView=VIEW_MENU;panelEnterPage(p);}
+String lastToast;void showToast(const String &s){lastToast=s;}void drawMenu(){}void redrawCurrentView(){}void enterPage(MenuPage p){menuPage=p;menuIndex=0;editActive=false;uiView=VIEW_MENU;panelEnterPage(p);}
 enum DspiTxnResult{DSPI_TXN_OK,DSPI_TXN_ERROR,DSPI_TXN_TIMEOUT,DSPI_TXN_BUSY};
 struct Native {
   struct Call{bool get;uint8_t req;uint16_t value,len;bool replay;uint8_t bytes[32];};

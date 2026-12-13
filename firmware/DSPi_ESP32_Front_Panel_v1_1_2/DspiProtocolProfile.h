@@ -342,6 +342,16 @@ class PagedFeedbackQueue {
 };
 
 struct CoreOutputPair { uint16_t left, right; bool clipping; };
+inline CoreOutputPair meterTapPair(const uint16_t *peaks,uint8_t count,uint8_t inputSlots,
+                                  uint8_t activeInputs,uint32_t clip,bool input){
+  if(!peaks||!inputSlots||inputSlots>8||count<inputSlots)return {};
+  const uint8_t start=input?0:inputSlots;
+  const uint8_t live=input?(activeInputs<inputSlots?activeInputs:inputSlots):count-start;
+  if(!live)return {};
+  const bool stereo=live>1;
+  return {peaks[start],uint16_t(stereo?peaks[start+1]:0),
+      (clip & ((stereo?3u:1u)<<start))!=0};
+}
 inline CoreOutputPair coreOutputPair(const Profile &profile, const CoreStatus &s) {
   const auto i = profile.channels.inputs;
   if (!s.valid || (i != 2 && i != 8)) return {};

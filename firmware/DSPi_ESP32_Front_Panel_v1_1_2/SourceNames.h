@@ -23,8 +23,18 @@ class SourceNames {
     source_=source;strcpy(draft_,text);strcpy(original_,names_[source]);
     stage_=1;deadline_=0;nextAt_=0;return true;
   }
-  bool notification(const uint8_t* p,uint16_t n){
-    if(support_!=Support::Native||!p||n!=40||p[0]!=2||p[1]!=0x0f||p[2]||p[4]>=7||p[6]||p[7])return false;
+  bool refresh(uint8_t source,Exchange exchange,void* context){
+    using namespace PanelControlMenus;
+    if(source>=8||busy()||support_==Support::Legacy)return false;
+    Frame f{};f.get=true;f.request=0x55;f.value=source;f.length=32;
+    const auto reply=exchange(context,f);
+    char text[32];
+    if(reply.status!=WireStatus::Ok||reply.size!=32||!decode(reply.bytes,text))return false;
+    support_=Support::Native;publish(source,text);return true;
+  }
+  bool notification(const uint8_t* p,uint16_t n,bool paged=false){
+    if((!paged&&support_!=Support::Native)||!p||n!=40||p[0]!=2||p[1]!=0x0f||p[2]||p[4]>=(paged?8:7)||p[6]||p[7])return false;
+    if(paged)support_=Support::Native;
     char text[32];if(!decode(p+8,text))return false;publish(p[4],text);return true;
   }
   bool service(uint32_t now,bool canWrite,Exchange exchange,void* context,
@@ -57,7 +67,7 @@ class SourceNames {
     support_=Support::Native;publish(source,text);
     if(stage_==1){if(strcmp(text,original_))finish(Result::Changed);else stage_=2;}
     else if(stage_==3)finish(strcmp(text,draft_)?Result::Changed:Result::Confirmed);
-    else {cursor_=(source+1)&7;nextAt_=now+500;}
+    else {cursor_=(source+1)&7;nextAt_=now+((allowed&~known_)?100:500);}
     return true;
   }
  private:

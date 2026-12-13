@@ -5944,6 +5944,7 @@ uint8_t homeVolumeDisplay = PanelHomeVolume::User;
 uint8_t accentPaletteIndex = PALETTE_CYAN;
 uint8_t volumeMeterPaletteIndex = PALETTE_CYAN;
 VuColourChoice analogVuColourChoice = VU_COLOUR_CYAN;
+bool analogVuInput = false; // Keep the existing output tap for upgrades.
 // One selected non-cyan face is generated into PSRAM and retained. Reusing
 // this fixed-size cache gives every analogue colour the same per-frame path as
 // the original cyan bitmap instead of transforming 76,800 pixels per needle
@@ -6293,6 +6294,8 @@ void applyBrightness();
 bool savePresetPanelSettings(uint8_t slot);
 bool applyPresetPanelSettings(uint8_t slot, bool force = false);
 InputSource displayedPhysicalInputSource();
+String sourceMenuText(InputSource source);
+void panelReadPagedInputNames(int source);
 void drawBleSpinner(int16_t cx, int16_t cy, uint8_t phase);
 void drawBase();
 void drawTaperLine(int16_t centerX, int16_t y, int16_t length,
@@ -6343,7 +6346,7 @@ bool drawVisualizer();
 bool stereoSpectrumVisible();
 void serviceStereoSpectrum();
 void serviceStereoSpectrumExit();
-float combinedOutputPeakDbfs();
+float selectedAnalogPeakDbfs();
 float analogDisplayVuFromDbfs(float dbfs);
 void resetAnalogPeakHold(float seedDb);
 bool wifiTransferExclusive();
@@ -8281,13 +8284,17 @@ static PanelControls::ChannelMap directPanelAudioMap()
 static void refreshDirectInputOptions()
 {
   uint8_t spdif[7]{}, enabled[1]{}, bt[4]{};
-  uint8_t choices = 1;
+  uint8_t choices = directInputMask | 1;
+  constexpr uint8_t spdifBits = (1u<<1) | (7u<<4);
   if (readDirectCoreValue(0x0324,7,spdif))
-    choices |= DspiProtocol::coreSpdifSourceMask(spdif,7);
-  if (readDirectCoreValue(0x0334,1,enabled) && enabled[0]==1) choices |= 1u<<2;
+    choices = (choices & ~spdifBits) | DspiProtocol::coreSpdifSourceMask(spdif,7);
+  if (readDirectCoreValue(0x0334,1,enabled))
+    choices = (choices & ~(1u<<2)) | ((enabled[0]==1) ? 1u<<2 : 0);
   if (directPagedProfile.channels.inputs==8 &&
-      readDirectCoreValue(0x0340,1,enabled) && enabled[0]==1) choices |= 1u<<3;
-  if (readDirectCoreValue(0x0d55,4,bt) && (bt[0]&1) && !(bt[1]&1)) choices |= 1u<<7;
+      readDirectCoreValue(0x0340,1,enabled))
+    choices = (choices & ~(1u<<3)) | ((enabled[0]==1) ? 1u<<3 : 0);
+  if (readDirectCoreValue(0x0d55,4,bt) && !(bt[1]&1))
+    choices = (choices & ~(1u<<7)) | ((bt[0]&1) ? 1u<<7 : 0);
   if (directCoreUsable()) directInputMask = choices | (1u<<directPagedStatus.source);
 }
 
@@ -12737,8 +12744,7 @@ bool mediaBrowserItemIsPlaying(uint8_t itemIndex)
 
 String sourceText()
 {
-  if (directCoreUsable()) return directPagedStatus.sourceName[0]
-      ? String(directPagedStatus.sourceName) : inputSourceDisplayText((InputSource)directPagedStatus.source);
+  if (directCoreUsable()) return sourceMenuText((InputSource)directPagedStatus.source);
   // Music is the ESP32's I2S programme, not a separate DSPi input or Home
   // layer.  Always present the source DSPi is actually listening to.
   return panelSourceLabel((uint8_t)dspi.source,inputSourceDisplayText(dspi.source),true);
@@ -12752,8 +12758,11 @@ InputSource displayedPhysicalInputSource()
 
 String sourceMenuText(InputSource source)
 {
-  if (directCoreUsable()) return uint8_t(source)==directPagedStatus.source && directPagedStatus.sourceName[0]
-      ? String(directPagedStatus.sourceName) : panelSourceLabel(uint8_t(source),inputSourceDisplayText(source),false);
+  if (directCoreUsable()) {
+    const String fallback=uint8_t(source)==directPagedStatus.source&&directPagedStatus.sourceName[0]
+      ? String(directPagedStatus.sourceName):inputSourceDisplayText(source);
+    return panelSourceLabel(uint8_t(source),fallback,false);
+  }
   return panelSourceLabel((uint8_t)source,inputSourceDisplayText(source),false);
 }
 
@@ -13026,7 +13035,7 @@ uint8_t menuItemCount(MenuPage page)
     case PAGE_PICO_BLUETOOTH: return bluetoothNowPlayingAvailable()?4:3;
     case PAGE_PICO_WIFI: return 7;
     case PAGE_MEDIA_SETTINGS: return 1;
-    case PAGE_SCREEN_SETTINGS: return 6;
+    case PAGE_SCREEN_SETTINGS: return 7;
     case PAGE_IDLE_SCREEN:
       return screenTimeoutAction == SCREEN_TIMEOUT_DIM ? 5 : 4;
     case PAGE_SPECTRUM: return 4;
@@ -13044,7 +13053,7 @@ String menuItemName(MenuPage page, uint8_t index)
   if(page==PAGE_PICO_BLUETOOTH)return index==0?"Audio Receiver":index==1?"Setup":
       (index==2&&bluetoothNowPlayingAvailable())?"Now Playing":"Back";
   if(page==PAGE_PICO_WIFI){
-    const char *labels[]={"Wi-Fi","Saved Network","IP Address","Signal","Country","Setup","Back"};
+    const char *labels[]={"Wi-Fi","Network","IP","Signal","Country","Setup","Back"};
     return labels[std::min<uint8_t>(index,6)];
   }
   if (networkOwnsPage(page)) return networkMenuName(page,index);
@@ -13129,6 +13138,7 @@ String menuItemName(MenuPage page, uint8_t index)
     if (index == 2) return "Idle Screen";
     if (index == 3) return "Spectrum";
     if (index == 4) return "Theme";
+    if (index == 6) return "VU Source";
     return "Volume display";
   }
   if (page == PAGE_SPECTRUM) {
@@ -13247,6 +13257,7 @@ String currentEditValue()
   }
   if (menuPage == PAGE_SCREEN_SETTINGS) {
     if (menuIndex == 0) return String(editInt);
+    if (menuIndex == 6) return editInt ? "Inputs" : "Outputs";
     return screenTimeoutText((uint8_t)editInt);
   }
   if (menuPage == PAGE_IDLE_SCREEN) {
@@ -13387,6 +13398,7 @@ String menuItemValue(MenuPage page, uint8_t index)
     if (index == 1) return screenTimeoutText(screenTimeoutOption);
     if (index == 2) return screenTimeoutActionText(screenTimeoutAction);
     if (index == 5) return homeVolumeDisplay == PanelHomeVolume::Master ? "Master" : "User";
+    if (index == 6) return analogVuInput ? "Inputs" : "Outputs";
     return "Open";
   }
   if (page == PAGE_IDLE_SCREEN) {
@@ -13582,7 +13594,7 @@ void activateScreenTimeoutView(uint8_t pageValue)
   screenTimeoutViewActive = true;
   visualizerPage = page;
   if (page == VISUALIZER_ANALOG) {
-    resetAnalogPeakHold(analogDisplayVuFromDbfs(combinedOutputPeakDbfs()));
+    resetAnalogPeakHold(analogDisplayVuFromDbfs(selectedAnalogPeakDbfs()));
     analogNeedleDb = analogPeakHeldDb;
     analogNeedleUpdatedAt = millis();
   } else {
@@ -14247,8 +14259,25 @@ float analogPeakSampleToDbfs(uint16_t peak)
   return 20.0f * log10f(max(linear, 0.000001f));
 }
 
-float combinedOutputPeakDbfs()
+static DspiProtocol::CoreOutputPair analogVuInputPair()
 {
+  if(directCoreUsable()){
+    const auto &p=directPagedProfile;
+    return DspiProtocol::meterTapPair(directPagedStatus.peaks,p.channels.inputs+p.channels.outputs,
+        p.channels.inputs,directPagedStatus.activeInputs,directPagedStatus.clipFlags,true);
+  }
+  if(!dspi.connected)return {};
+  return DspiProtocol::meterTapPair(dspi.peaks,dspi.meterChannelCount,
+      meterLeftChannelIndex(),2,dspi.clipFlags,true);
+}
+
+float selectedAnalogPeakDbfs()
+{
+  if(analogVuInput){
+    if(!analogPeakSampleValid)return -40.0f;
+    const auto pair=analogVuInputPair();
+    return constrain(analogPeakSampleToDbfs(max(pair.left,pair.right)),-40.0f,0.0f);
+  }
   if(directCoreUsable()){
     if(displayedVolumeMuted()||!analogPeakSampleValid)return -40.0f;
     const auto pair=DspiProtocol::coreOutputPair(directPagedProfile,directPagedStatus);
@@ -14286,17 +14315,18 @@ void resetAnalogPeakHold(float seedDb)
 float analogPeakTargetDb()
 {
   const bool paged=directCoreUsable();
-  if (paged ? (!displayedVolumeMuted()&&analogPeakSampleValid&&
+  if (analogVuInput ? (analogPeakSampleValid&&analogVuInputPair().clipping)
+            : paged ? (!displayedVolumeMuted()&&analogPeakSampleValid&&
                 DspiProtocol::coreOutputPair(directPagedProfile,directPagedStatus).clipping)
             : outputClipActive()) return 5.0f;
 
-  if (!(paged||dspi.connected) || (paged?displayedVolumeMuted():dspi.muted) || !analogPeakSampleValid) {
+  if (!(paged||dspi.connected) || (!analogVuInput&&(paged?displayedVolumeMuted():dspi.muted)) || !analogPeakSampleValid) {
     resetAnalogPeakHold(-20.0f);
     return -20.0f;
   }
 
   const unsigned long now = millis();
-  const float sampleDb = analogDisplayVuFromDbfs(combinedOutputPeakDbfs());
+  const float sampleDb = analogDisplayVuFromDbfs(selectedAnalogPeakDbfs());
   const bool holdExpired =
       analogPeakHoldUntil == 0 || (long)(now - analogPeakHoldUntil) >= 0;
 
@@ -14753,10 +14783,9 @@ void drawMenuValue(int16_t y, const String &value)
   uint16_t valueColour = selectedForEdit ? uiAccent() : uiMainText();
 
   if (menuPage == PAGE_INPUT) {
-    // Retain the existing native source font. Full aliases may be31 bytes;
-    // bound their preview without shrinking or changing routing identity.
-    drawFontCentredGlowColour(FontLarge, y,
-        ellipsizeFontText(FontLarge, value, UI_W - 24), valueColour);
+    const FontDef &font=fontTextWidth(FontLarge,value)<=UI_W-24?FontLarge:FontMedium;
+    drawFontCentredGlowColour(font, y+( &font==&FontMedium?20:0),
+        ellipsizeFontText(font, value, UI_W - 24), valueColour);
     return;
   }
 
@@ -15165,6 +15194,7 @@ void showPresetChangeOverlay(uint8_t slot)
 
 void showSourceChangeOverlay(InputSource source)
 {
+  panelReadPagedInputNames(uint8_t(source));
   if (uiView != VIEW_CHANGE_OVERLAY) {
     changeOverlayReturnView = (uiView == VIEW_VISUALIZER ||
         (uiView == VIEW_FEATURE_CONFIRM &&
@@ -15302,6 +15332,22 @@ void beginWifiTransferConfirmation()
   fadeUiIn();
 }
 
+static void drawWifiTransferLine(int16_t y,const String &text)
+{
+  constexpr int16_t maximum=UI_W-18;
+  if(fontTextWidth(FontMedium,text)<=maximum){
+    drawFontCentredGlowColour(FontMedium,y,text,uiMainText());
+  }else if(fontTextWidth(FontSmall,text)<=maximum){
+    drawFontCentredGlowColour(FontSmall,y+4,text,uiMainText());
+  }else{
+    const auto width=fontTextWidthScaledKerned(FontSmall,text,100);
+    const uint8_t scale=uiSourceAnnouncementScale(width,maximum);
+    const String line=ellipsizeFontText(FontSmall,text,maximum*100L/scale);
+    const int16_t fitted=fontTextWidthScaledKerned(FontSmall,line,scale);
+    drawFontTextScaledKerned(FontSmall,std::max<int16_t>(0,(UI_W-fitted)/2),y+5,line,uiMainText(),scale);
+  }
+}
+
 void drawWifiTransferScreen()
 {
   uiView = VIEW_WIFI_TRANSFER_ACTIVE;
@@ -15320,11 +15366,9 @@ void drawWifiTransferScreen()
                             uiMainText());
   String openLine = String("Open: ") +
       (wifiTransferUiIp[0] ? wifiTransferUiIp : "192.168.4.1");
-  openLine = ellipsizeFontText(FontMedium, openLine, UI_W - 18);
-  drawFontCentredGlowColour(FontMedium, 143, openLine, uiMainText());
+  drawWifiTransferLine(143,openLine);
   String status = cleanDisplayText(String(wifiTransferUiStatus), 80);
-  status = ellipsizeFontText(FontMedium, status, UI_W - 18);
-  drawFontCentredGlowColour(FontMedium, 174, status, uiMainText());
+  drawWifiTransferLine(174,status);
   String progress = cleanDisplayText(String(wifiTransferUiProgress), 80);
   progress = ellipsizeFontText(FontMedium, progress, UI_W - 18);
   if (progress.length()) {
@@ -15415,7 +15459,7 @@ void toggleVisualizer()
   fadeUiOut();
   if (visualizerPage == VISUALIZER_SPECTRUM) {
     visualizerPage = VISUALIZER_ANALOG;
-    resetAnalogPeakHold(analogDisplayVuFromDbfs(combinedOutputPeakDbfs()));
+    resetAnalogPeakHold(analogDisplayVuFromDbfs(selectedAnalogPeakDbfs()));
     analogNeedleDb = analogPeakHeldDb;
     analogNeedleUpdatedAt = millis();
     drawVisualizer();
@@ -16127,13 +16171,20 @@ void drawSystemSettingsList()
     const int16_t requestedValueWidth = menuPage == PAGE_FEATURES ? 42 :
         paletteSwatch ? 28 :
         (value.length() ? fontTextWidth(listFont, value) + unitWidth : 0);
-    const UiListColumns columns = uiListColumns(UI_W, requestedValueWidth);
-    String label = ellipsizeFontText(listFont,
-        menuItemName(menuPage, row), columns.labelWidth);
+    const String fullLabel=menuItemName(menuPage,row);
+    const bool wifiValue=menuPage==PAGE_PICO_WIFI&&(row==1||row==2);
+    const int16_t valueLimit=wifiValue?std::max<int16_t>(140,UI_W-34-fontTextWidth(listFont,fullLabel)):140;
+    const UiListColumns columns = uiListColumns(UI_W, requestedValueWidth,valueLimit);
+    String label = ellipsizeFontText(listFont,fullLabel,columns.labelWidth);
     drawFontText(listFont, columns.labelX, y + textY, label, networkMenuPlaying(menuPage,row) ? uiAccent() : uiMainText());
     if (value.length()) {
-      value = ellipsizeFontText(listFont, value,
-          columns.valueWidth - unitWidth);
+      if(wifiValue&&fontTextWidth(listFont,value)>columns.valueWidth){
+        const auto scale=uiSourceAnnouncementScale(fontTextWidthScaledKerned(listFont,value,100),columns.valueWidth);
+        value=ellipsizeFontText(listFont,value,columns.valueWidth*100L/scale);
+        const auto width=fontTextWidthScaledKerned(listFont,value,scale);
+        drawFontTextScaledKerned(listFont,columns.valueRight-width,y+textY,value,uiAccent(),scale);
+      }else{
+      value = ellipsizeFontText(listFont, value,columns.valueWidth - unitWidth);
       if (tubeUnit) {
         const int16_t numberX = columns.valueRight - unitWidth -
             fontTextWidth(listFont, value);
@@ -16147,6 +16198,7 @@ void drawSystemSettingsList()
             bleMenuActionForIndex(row) == BLE_MENU_DEVICE && !bleProfileValid
             ? uiDimText() : uiAccent();
         drawFontRight(listFont, columns.valueRight, y + textY, value, valueColour);
+      }
       }
     }
     if (paletteSwatch) {
@@ -16420,6 +16472,10 @@ void enterPage(MenuPage page)
   picoWireless.confirm=false;
   if(page==PAGE_SYSTEM&&directCoreUsable())probePicoWireless();
   if(page==PAGE_PICO_WIFI||page==PAGE_PICO_BLUETOOTH){picoWireless.step=0;picoWireless.at=0;}
+  if(directCoreUsable()&&(page==PAGE_INPUT||page==PAGE_INPUT_NAMES)){
+    refreshDirectInputOptions();
+    panelReadPagedInputNames(-1);
+  }
   if(directCoreUsable()&&pagedBasicEffectPage(page)&&!refreshPagedBasicEffect(page))
     showToast("Effect read unavailable");
   if ((page == PAGE_SPECTRUM || page == PAGE_SPECTRUM_COLOURS) &&
@@ -16671,6 +16727,7 @@ void beginEdit()
     editInt = mediaSeekStepIndex;
   } else if (menuPage == PAGE_SCREEN_SETTINGS) {
     if (menuIndex == 0) editInt = brightnessPercent;
+    else if (menuIndex == 6) editInt = analogVuInput;
     else editInt = screenTimeoutOption;
   } else if (menuPage == PAGE_IDLE_SCREEN) {
     editInt = screenDimPercent;
@@ -16795,6 +16852,8 @@ void adjustEdit(int direction)
       applyBrightness();
     } else if (menuIndex == 1) {
       editInt = wrapEditInt(editInt, direction, 1, 0, 4);
+    } else if (menuIndex == 6) {
+      editInt = !editInt;
     }
   } else if (menuPage == PAGE_IDLE_SCREEN) {
     editInt = wrapEditInt(editInt, direction, 10, 10, 80);
@@ -16861,6 +16920,7 @@ void applyEdit()
         static_cast<LimiterParam>(menuIndex), editFloat);
   } else if (menuPage == PAGE_INPUT) {
     InputSource selectedSource = (InputSource)editInt;
+    const bool changed=selectedSource!=displayedPhysicalInputSource();
     // Any genuine input change takes ownership from the ESP S/PDIF player.
     // Clear even a parked/paused queue so a later Play cannot unexpectedly
     // reclaim S/PDIF after the listener deliberately selected another input.
@@ -16877,7 +16937,10 @@ void applyEdit()
       ok = restoreDspiMediaRoute();
     } else if (directCoreUsable()) {
       ok = setInputSource(selectedSource,true);
-      if (ok) discardPendingMediaRouteRestore("input menu");
+      if (ok) {
+        discardPendingMediaRouteRestore("input menu");
+        if(changed){editActive=false;showSourceChangeOverlay(selectedSource);return;}
+      }
     } else {
       ok = selectedSource == dspi.source ||
            (dspi.connected && setInputSource(selectedSource, true));
@@ -16976,6 +17039,9 @@ void applyEdit()
       applyBrightness();
     } else if (menuIndex == 1) {
       screenTimeoutOption = (uint8_t)editInt;
+    } else if (menuIndex == 6) {
+      analogVuInput=editInt!=0;
+      resetAnalogPeakHold(-20.0f);
     }
     markDeferredPreference(PREF_DIRTY_PANEL_SETTINGS);
     recordUserActivity();
@@ -17577,7 +17643,7 @@ void changeInput(int direction)
       if (mediaPlayerPoc.active() || mediaPlaybackSuspended || mediaCurrentPath[0] ||
           mediaTrackTransitionActive()) stopMediaForInputChange("input change");
       if (!setInputSource((InputSource)target,true)) showToast("DSPi busy");
-      else showToast(inputSourceDisplayText((InputSource)target));
+      else {showSourceChangeOverlay((InputSource)target);return;}
     }
     redrawCurrentView();
     return;
@@ -20646,6 +20712,7 @@ void serviceDeferredPreferences()
          preferences.putUChar("screen_to", screenTimeoutOption) == 1 &&
          preferences.putUChar("screen_dim", screenDimPercent) == 1 &&
          preferences.putUChar("screen_act", screenTimeoutAction) == 1 &&
+         preferences.putUChar("vu_input", analogVuInput?1:0) == 1 &&
          preferences.putUChar("media_seek", mediaSeekStepIndex) == 1 &&
          preferences.putUChar("media_set_ver", MEDIA_SETTINGS_VERSION) == 1 &&
          preferences.putBytes("sp_cfg", &spectrumSelection,
@@ -21942,6 +22009,7 @@ void setup()
 
   preferences.begin("dspi-panel", false);
   loadHomeVolumeDisplayPreference();
+  analogVuInput=preferences.getUChar("vu_input",0)==1;
 
   setDefaultSpectrumBarColours();
   if (preferences.getBytesLength("spbar_cfg") == sizeof(spectrumBarColours)) {
