@@ -14,8 +14,9 @@ struct TransportRequest {
   dspi_request_t request{};
   LinkOwner owner=LinkOwner::Panel;
   uint16_t session=0;
-  uint32_t sessionGeneration=0, job=0;
+  uint32_t sessionGeneration=0, deviceGeneration=0, job=0;
   bool mayRetry=false;
+  bool pagedLocal=false;
   LinkTicket ticket{};
 };
 
@@ -24,20 +25,23 @@ struct TransportRequest {
 class Broker {
  public:
   static constexpr unsigned Capacity=12, MaxPayload=8192;
-  static bool safeReplay(bool get,uint8_t request) {
-    return get && link_policy_class(request,true)==LINK_CLASS_READ;
+  static bool safeReplay(const dspi_request_t &r) {
+    return r.is_get && link_policy_class(link_policy_command_id(r.request,r.index),true)==LINK_CLASS_READ;
+  }
+  static bool validPayload(const dspi_request_t &r) {
+    return r.length<=MaxPayload && (r.is_get || !r.length || r.payload) &&
+        link_uart_shape_allows(link_policy_command_id(r.request,r.index),
+                              r.is_get,r.value,r.length);
   }
   LinkAdmission submit(const TransportRequest& input,LinkTicket& ticket) {
     const auto& r=input.request;
-    if(r.length>MaxPayload || (!r.is_get && r.length && !r.payload) ||
-       (!r.is_get && r.request!=0xa1 && r.length>64) ||
-       (r.is_get && r.request!=0xa0 && r.length>132)) return LinkAdmission::Invalid;
+    if(!validPayload(r)) return LinkAdmission::Invalid;
     if(localJob_ && (input.owner!=LinkOwner::Panel || input.job!=localJob_)) return LinkAdmission::Busy;
     const bool bulk=!r.is_get && r.length>64;
     if(bulk && bulkUsed_) return LinkAdmission::Busy;
     for(auto& slot:slots_) if(!slot.used) {
       slot.used=true; slot.cancelled=false; slot.active=false; slot.bulk=bulk;
-      slot.work=input; slot.work.mayRetry=input.mayRetry && safeReplay(r.is_get,r.request);
+      slot.work=input; slot.work.mayRetry=input.mayRetry && safeReplay(r);
       if(++sequence_==0) { ++epoch_; ++sequence_; }
       slot.work.ticket={epoch_,sequence_}; ticket=slot.work.ticket;
       if(!r.is_get && r.length) {
@@ -72,6 +76,15 @@ class Broker {
        slot.work.session==session && slot.work.sessionGeneration==generation) {
       if(slot.active)slot.cancelled=true;else finish(slot.work.ticket);
     }
+  }
+  // True when already on the wire: its completion still belongs to the
+  // abandoning caller. Never let a queued SET run after its UI timed out.
+  bool abandon(LinkTicket ticket) {
+    for(auto& slot:slots_) if(slot.used && equal(slot.work.ticket,ticket)) {
+      if(slot.active){slot.cancelled=true;return true;}
+      finish(ticket);return false;
+    }
+    return false;
   }
   bool cancelled(LinkTicket ticket)const {
     for(const auto& slot:slots_)if(slot.used&&equal(slot.work.ticket,ticket))return slot.cancelled;

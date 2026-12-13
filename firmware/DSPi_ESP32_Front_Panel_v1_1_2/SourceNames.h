@@ -8,7 +8,7 @@ class SourceNames {
   enum class Result:uint8_t {None,Confirmed,Changed,Unknown};
   using Exchange=PanelControlMenus::Reply(*)(void*,const PanelControlMenus::Frame&);
   Support support()const{return support_;}
-  bool known(uint8_t source)const{return source<7&&(known_&(1u<<source));}
+  bool known(uint8_t source)const{return source<8&&(known_&(1u<<source));}
   const char* name(uint8_t source)const{return known(source)?names_[source]:"";}
   bool busy()const{return stage_!=0;}
   Result takeResult(){Result r=result_;result_=Result::None;return r;}
@@ -27,14 +27,18 @@ class SourceNames {
     if(support_!=Support::Native||!p||n!=40||p[0]!=2||p[1]!=0x0f||p[2]||p[4]>=7||p[6]||p[7])return false;
     char text[32];if(!decode(p+8,text))return false;publish(p[4],text);return true;
   }
-  bool service(uint32_t now,bool canWrite,Exchange exchange,void* context){
+  bool service(uint32_t now,bool canWrite,Exchange exchange,void* context,
+               uint8_t allowed=0x7f,uint16_t writeSettle=100){
     using namespace PanelControlMenus;
     if(support_==Support::Legacy)return false;
     if(stage_&&!deadline_)deadline_=now+4000;
     if(stage_&&int32_t(now-deadline_)>=0){finish(Result::Unknown);return false;}
     if(nextAt_&&int32_t(now-nextAt_)<0)return false;
     if(stage_==2&&!canWrite)return false;
-    const uint8_t source=stage_?source_:support_==Support::Unknown?0:cursor_;
+    if(!allowed)return false;
+    if(stage_&&!(allowed&(1u<<source_))){finish(Result::Unknown);return false;}
+    uint8_t source=stage_?source_:support_==Support::Unknown?0:cursor_;
+    while(!(allowed&(1u<<source)))source=(source+1)&7;
     Frame f;f.get=stage_!=2;f.request=f.get?0x55:0x54;f.value=source;f.length=32;
     if(!f.get){
       if(strcmp(names_[source],original_)){finish(Result::Changed);return false;}
@@ -42,7 +46,7 @@ class SourceNames {
       stage_=3; // Mark sent before dispatch: a lost ACK must never replay SET.
     }
     Reply r=exchange(context,f);nextAt_=now+100;
-    if(!f.get){if(r.status==WireStatus::Busy)stage_=2;return true;}
+    if(!f.get){if(r.status==WireStatus::Busy)stage_=2;else nextAt_=now+writeSettle;return true;}
     if(r.status==WireStatus::Busy)return true;
     if(support_==Support::Unknown){
       if(r.status==WireStatus::Rejected||(r.status==WireStatus::Ok&&r.size==4)){support_=Support::Legacy;return true;}
@@ -53,7 +57,7 @@ class SourceNames {
     support_=Support::Native;publish(source,text);
     if(stage_==1){if(strcmp(text,original_))finish(Result::Changed);else stage_=2;}
     else if(stage_==3)finish(strcmp(text,draft_)?Result::Changed:Result::Confirmed);
-    else {cursor_=(source+1)%7;nextAt_=now+500;}
+    else {cursor_=(source+1)&7;nextAt_=now+500;}
     return true;
   }
  private:
@@ -62,7 +66,7 @@ class SourceNames {
   void publish(uint8_t source,const char* text){if(!known(source)||strcmp(names_[source],text)){strcpy(names_[source],text);changed_=true;}known_|=1u<<source;}
   void finish(Result result){stage_=0;deadline_=0;result_=result;}
   Support support_=Support::Unknown;Result result_=Result::None;
-  char names_[7][32]{},draft_[32]{},original_[32]{};
+  char names_[8][32]{},draft_[32]{},original_[32]{};
   uint8_t known_=0,cursor_=0,stage_=0,source_=0;bool changed_=false;
   uint32_t nextAt_=0,deadline_=0;
 };

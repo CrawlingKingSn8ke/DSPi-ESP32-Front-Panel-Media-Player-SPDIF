@@ -19,6 +19,16 @@ static void mapping() {
   uint8_t id = 99, slot = 99;
   uint16_t selector = 0;
   CHECK(!outputEqId(unknown, 0, id));
+  // A validated V38 topology retains every ordinary output, including
+  // the final right channel. Legacy PDM conflict rules must not apply.
+  const ChannelMap beta3 = {8, 8, 4, true};
+  CHECK(outputPinSlot(beta3, 7, slot) && slot == 3);
+  CHECK(outputEqId(beta3, 7, id) && id == 15);
+  CHECK(!outputEqId(beta3, 8, id));
+  CHECK(checkOutputEnable(beta3, 7, 0x7f) == Result::Ok);
+  const ChannelMap beta3Small = {2, 4, 2, true};
+  CHECK(outputPinSlot(beta3Small, 3, slot) && slot == 1);
+  CHECK(checkOutputEnable(beta3Small, 2, 0x08) == Result::Ok);
   CHECK(selectProfile({Platform::Rp2350, 0, 9, true, true}) == Profile::Unknown);
   CHECK(selectProfile({Platform::Rp2350, 2, 9, true, true}) == Profile::Unknown);
   CHECK(selectProfile({Platform::Rp2350, 8, 9, false, true}) == Profile::Unknown);

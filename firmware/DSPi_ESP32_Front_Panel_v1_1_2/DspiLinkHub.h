@@ -14,5 +14,6 @@ bool hubAllowsLocal(const dspi_request_t&);
 bool remoteAnalyserActive(uint32_t nowMs);
 bool takeHubMutation();
 bool takeHubControlChange();
+uint8_t takeHubPagedFeedback(uint32_t generation);
 bool hubExternalWritePossible();
 }

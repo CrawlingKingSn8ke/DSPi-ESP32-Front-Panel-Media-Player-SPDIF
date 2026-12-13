@@ -65,7 +65,7 @@ String linkMenuValue(MenuPage p,uint8_t row){using namespace LinkPanel;auto stat
     case PAGE_WIFI:{const bool connected=PanelWifi::snapshot().stationConnected;if(WifiSignal::isSignal(row,connected))return "View";row=WifiSignal::baseRow(row,connected);if(row==0)return settings.ssid[0]?shortText(settings.ssid):"Not set";return row==1?String(phase()):row==3?String(""):String("Open");}
     case PAGE_LINK:if(row==0)return phase();if(row==1)return "PIN";return row==2?"View":"PIN";
     case PAGE_LINK_NETWORK:return row==0?(settings.ssid[0]?shortText(settings.ssid):"Not set"):row==1?"Open Setup":row==2?"Confirm":"";
-    case PAGE_LINK_CONNECTION:if(row==0)return phase();if(row==1)return status.dspi?"Connected":"Waiting";return row==2?"View":String(status.clients);
+    case PAGE_LINK_CONNECTION:if(row==0)return phase();if(row==1)return status.dspi?"Connected":DspiLink::transportStatus().pagedIdentityKnown?"1.1.7 detected":"Waiting";return row==2?"View":String(status.clients);
     case PAGE_LINK_SECURITY:if(row==0)return DspiLink::linkPinSet()?"On":"Not set";return row==1?"Edit":row==2?"View":"Confirm";
     case PAGE_LINK_ADDRESS:if(row==0)return status.ip[0]?String(status.ip):String("Not connected");if(row==1)return "11915";return shortText(settings.bridge.hostname);
     case PAGE_LINK_PIN:return row==0?String(pin):String("Apply");
@@ -265,7 +265,7 @@ void serviceLinkPanel(){using namespace LinkPanel;
   }
   if(DspiLink::transportRunning()){
     const auto wire=DspiLink::transportStatus();
-    if(!wire.present)dspi.connected=false;
+    if(!wire.present||wire.pagedIdentityKnown)dspi.connected=false;
     if((wire.present&&wire.generation!=wireGeneration)||wire.droppedNotifications!=droppedNotices||DspiLink::takeHubMutation()){
       wireGeneration=wire.generation;droppedNotices=wire.droppedNotifications;
       panelInvalidate();stateRefreshRequested=true;externalRuntimeRefreshRequested=true;
@@ -286,7 +286,10 @@ void serviceLinkPanel(){using namespace LinkPanel;
     const bool decoderQuiet=mediaPlayerPoc.serviceStopCleanup()&&mediaPlayerPoc.playbackState()==MediaPlaybackState::Stopped&&!mediaPlayerPoc.seeking()&&!mediaTrackTransitionActive();
     const bool artworkQuiet=!__atomic_load_n(&mediaArtworkWorkerBusy,__ATOMIC_ACQUIRE)&&!mediaArtworkRequestPending&&!mediaArtworkJobSubmitted;
     if(mode.prepared(decoderQuiet,artworkQuiet,!mediaRoute.captured&&!mediaRouteRestorePending,!jobs)){
-      if(!DspiLink::beginTransport(DspiSerial)||!DspiLink::startHub(settings)){mode.fail();showToast("Link could not start");}
+      dspiInvalidateDirectIdentity();
+      // The worker still requires the full V38 identity/topology handshake
+      // before advertising a paged DSPi or forwarding its allowed commands.
+      if(!DspiLink::beginTransport(DspiSerial,true)||!DspiLink::startHub(settings)){mode.fail();showToast("Link could not start");}
       else AudioDiagnostics::event(AudioDiagnostics::Event::LinkStarted,millis());
     }
   }

@@ -4,6 +4,7 @@
 #include "DspiLinkAssets.h"
 #include "DspiLinkSpectrum.h"
 #include "DspiLinkControl.h"
+#include "DspiProtocolProfile.h"
 #include "PanelWifi.h"
 #include <Arduino.h>
 #include <WiFi.h>
@@ -15,7 +16,8 @@ struct HubState {
   SocketToken sessions[2]{};bool localJob=false,mdns=false,devicePresent=false;
   uint32_t retryAt=0;char serial[17]{};
   uint32_t generation=0;bool mutation=false,controlChanged=false;SpectrumDemand analyser;
-  struct Meta {uint32_t tag=0,generations[2]{};uint8_t request=0,sessions=0;uint16_t value=0;bool get=false,writes=false;} meta[Broker::Capacity];
+  DspiProtocol::PagedFeedbackQueue pagedFeedback;
+  struct Meta {uint32_t tag=0,generations[2]{},deviceGeneration=0;uint8_t sessions=0;uint16_t id=0,value=0;bool get=false,writes=false;} meta[Broker::Capacity];
 };
 HubState* state=nullptr;
 bool sendText(void*,int slot,const char* text,size_t size){
@@ -39,7 +41,9 @@ bool submitHub(void*,const dspi_request_t* request,bool replay,uint32_t tag){
   HubState::Meta* meta=nullptr;for(auto& m:state->meta)if(!m.tag){meta=&m;break;}
   if(!meta)return false;
   LinkTicket ticket;if(submit(input,ticket)!=LinkAdmission::Accepted)return false;
-  meta->tag=tag;meta->request=request->request;meta->value=request->value;meta->get=request->is_get;meta->writes=pending.writes;
+  meta->tag=tag;meta->id=link_policy_command_id(request->request,request->index);
+  meta->deviceGeneration=state->generation;
+  meta->value=request->value;meta->get=request->is_get;meta->writes=pending.writes;
   if(input.session<2)meta->sessions=uint8_t(1u<<input.session);
   else if(pending.kind==HUB_WORK_POLL){
     for(unsigned i=0;i<2;++i)if(state->hub.sessions[i].state==HUB_SESSION_OPEN){
@@ -111,7 +115,7 @@ bool startHub(const LinkNetworkSettings& settings){
   snprintf(state->status.ssid,sizeof(state->status.ssid),"%s",settings.ssid);snprintf(state->status.hostname,sizeof(state->status.hostname),"%s",settings.bridge.hostname);
   hub_io_t io{};io.send_text=sendText;io.send_binary=sendBinary;io.close=close;io.ping=ping;io.submit=submitHub;io.now_ms=now;
   io.apply_settings=apply;io.start_wifi_scan=scan;io.wifi_join=join;io.restart=restart;io.save_device_name=saveName;io.load_device_name=loadName;io.advertise=advertise;io.describe_bridge=describe;
-  hub_config_t config{};config.settings=settings.bridge;config.board=&panelLinkBoard();config.max_sessions=2;config.version="1.5.1";config.reserved_poll_bps=3000;
+  hub_config_t config{};config.settings=settings.bridge;config.board=&panelLinkBoard();config.max_sessions=2;config.version="1.6.0";config.reserved_poll_bps=3000;
   auto crypto=linkCrypto();hub_init(&state->hub,&io,&config,&crypto,&saved);
   if(!PanelWifi::beginStation(PanelWifi::Owner::Link,settings.ssid,settings.password,settings.bridge.hostname)){delete state;state=nullptr;return false;}
   state->retryAt=millis()+30000;return true;
@@ -120,14 +124,24 @@ void hubNativeNotification(const uint8_t* bytes,uint16_t size){if(state)hub_noti
 void hubNativeReply(uint32_t tag,const dspi_reply_t& reply){
   if(!state)return;
   for(auto& m:state->meta)if(m.tag==tag){
-    if(m.writes&&(reply.kind!=DSPI_REPLY_ANSWERED||reply.status==DSPI_STATUS_OK)){
-      if(controlWrite(m.request))state->controlChanged=true;else state->mutation=true;
+    if(m.id>=0x100){
+      if(m.writes && reply.kind!=DSPI_REPLY_NO_DEVICE){
+        const auto wire=transportStatus();
+        if(wire.pagedIdentityKnown)
+          state->pagedFeedback.add(DspiProtocol::pagedReplyFeedback(m.id,m.writes,
+              reply.kind==DSPI_REPLY_ANSWERED,reply.status,m.deviceGeneration,wire.generation),
+              wire.generation,millis());
+      }
+    }else if(m.writes&&(reply.kind!=DSPI_REPLY_ANSWERED||reply.status==DSPI_STATUS_OK)){
+      if(controlWrite(uint8_t(m.id)))state->controlChanged=true;
+      else state->mutation=true;
     }
     if(reply.kind==DSPI_REPLY_ANSWERED&&reply.status==DSPI_STATUS_OK){
       for(unsigned i=0;i<2;++i)if((m.sessions&(1u<<i))&&m.generations[i]==state->sessions[i].generation){
-        if(m.get&&(m.request==0x0b||m.request==0x0c||m.request==0x0f))state->analyser.note(i,millis());
-        if(!m.get&&m.request==0x08)state->analyser.note(i,millis());
-        if(m.get&&m.request==0x0e&&m.value==0)state->analyser.closed(i);
+        if(m.get&&(m.id==0x000b||m.id==0x000c||m.id==0x000f||m.id==0x0923||m.id==0x0924))
+          state->analyser.note(i,millis());
+        if(!m.get&&(m.id==0x0008||m.id==0x0920||m.id==0x0928))state->analyser.note(i,millis());
+        if((m.get&&m.id==0x000e&&m.value==0)||(!m.get&&m.id==0x0929))state->analyser.closed(i);
       }
     }
     m={};break;
@@ -136,6 +150,7 @@ void hubNativeReply(uint32_t tag,const dspi_reply_t& reply){
 }
 bool takeHubMutation(){if(!state)return false;bool changed=state->mutation;state->mutation=false;return changed;}
 bool takeHubControlChange(){if(!state)return false;bool changed=state->controlChanged;state->controlChanged=false;return changed;}
+uint8_t takeHubPagedFeedback(uint32_t generation){return state?state->pagedFeedback.take(generation,millis()):0;}
 bool hubExternalWritePossible(){
   if(!state)return false;
   if(state->mutation||state->hub.origin_count)return true;
@@ -144,7 +159,7 @@ bool hubExternalWritePossible(){
 }
 bool remoteAnalyserActive(uint32_t nowMs){return state&&state->analyser.active(nowMs);}
 bool hubAllowsLocal(const dspi_request_t& request){
-  return !state||!state->hub.device.locked_by||Broker::safeReplay(request.is_get,request.request);
+  return !state||!state->hub.device.locked_by||Broker::safeReplay(request);
 }
 void serviceHub(bool localJob){
   if(!state)return;
@@ -159,9 +174,23 @@ void serviceHub(bool localJob){
   }
   const auto wire=transportStatus();
   if(wire.present&&(!state->devicePresent||wire.generation!=state->generation)){
-    hub_device_found(&state->hub,&wire.identity,wire.baud);state->devicePresent=true;state->generation=wire.generation;snprintf(state->serial,sizeof(state->serial),"%s",wire.identity.serial);
+    state->generation=wire.generation;
+    if(wire.pagedIdentityKnown){
+      const auto& p=wire.pagedIdentity;
+      dspi_identity_t id{};
+      memcpy(id.serial,p.serial,sizeof(id.serial));
+      memcpy(id.platform,p.platform,sizeof(id.platform));
+      id.platform_length=7;id.uart_live=true;id.notify_enabled=p.notify_enabled;
+      id.has_uart_config=true;id.configured_baud=p.configured_baud;
+      state->devicePresent=hub_device_found_paged(&state->hub,&id,wire.baud,p.board_name,1,0);
+      if(!state->devicePresent)hub_device_lost(&state->hub);
+      snprintf(state->serial,sizeof(state->serial),"%s",id.serial);
+    }else{
+      hub_device_found(&state->hub,&wire.identity,wire.baud);state->devicePresent=true;
+      snprintf(state->serial,sizeof(state->serial),"%s",wire.identity.serial);
+    }
   }else if(!wire.present&&state->devicePresent){hub_device_lost(&state->hub);state->devicePresent=false;}
-  state->status.dspi=wire.present;
+  state->status.dspi=state->devicePresent;
   if(WiFi.status()==WL_CONNECTED&&!state->status.online){
     auto ip=WiFi.localIP().toString();
     if(!startNetwork(state->settings.bridge.hostname,ip.c_str(),assets)){

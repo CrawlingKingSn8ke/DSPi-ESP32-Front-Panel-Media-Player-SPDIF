@@ -7,32 +7,26 @@ ESP32-S3 front-panel firmware with integrated SD-card and SMB network music play
 
 The front-panel interface, presets, BLE remote support, analogue VU, stereo Spectrum and local Wi-Fi transfer/update portal remain included.
 
-## Version 1.5.1
+## Version 1.6.0
 
-DSPi Link now advertises the standard Console discovery service. Hub names follow renaming, and advertised device details follow the connected DSPi.
+- **DSPi v1.1.7-beta3 support:** the ESP now uses beta3's paged UART interface for panel controls, and Windows Console v1.1.7-beta3 can connect through ESP DSPi Link.
+- **Bluetooth Now Playing:** view title, artist, album and playback progress from a phone playing through a Pico 2 W. The panel shows vinyl artwork, offers Previous, Play/Pause and Next on the encoder and BLE remote, and shows phone volume changes on its full-screen volume card.
+- **Pico Wireless:** view the Pico's Wi-Fi and Bluetooth state, switch Pico Wi-Fi on or off, and open Bluetooth Now Playing. Bluetooth setup and Pico Wi-Fi provisioning are done in Console over USB.
+- **Beta3 hardware view:** shows the attached DSPi's hardware settings, including PWM output types where available. Change beta3 pin and clock settings in Console.
 
-### New since v1.4.0
-
-- **Network music:** browse Windows or NAS SMB shares as folders and play WAV, FLAC and MP3 through the existing S/PDIF output. Includes album artwork, scrolling filenames, track controls and the same Now Playing layout as the SD player.
-- **DSPi Link:** connect compatible DSPi Console applications over the local network through the panel's UART bridge. The encoder, BLE remote and panel controls remain available while Link is active.
-- **Wi-Fi setup:** QR-guided phone setup, a network picker, shared connection settings, a connected-only signal page and a Wi-Fi indicator. Network playback tries the strongest matching access point first.
-- **Retro theme:** seven-segment volume, pixel-style text, dimmed inactive segments and separate Retro volume colour.
-- **Volume display and control:** choose User Volume or Master Volume under **System > Screen Settings > Volume display**. The home display, encoder and learned volume controls follow the selected mode.
-- **DSPi source names:** compatible DSPi v1.1.6 firmware shares physical-input names with Console and the panel. Input visibility and order remain panel settings.
-- **Preset navigation:** an explicit Back entry below Preset Tools for encoder-only operation.
-- **DSPi v1.1.6 integration:** supports the current control-interface version 22 alongside capability-based access to output, EQ and hardware controls.
+SD and SMB music playback, Retro theme, local Wi-Fi transfer/OTA, Spectrum, analogue VU and BLE remote support remain included. See the [v1.5.0 release notes](RELEASE-NOTES-v1.5.0.md) for the original SMB and Link additions.
 
 User Volume represents listening level and drives loudness compensation. Master Volume provides overall attenuation without changing that User level.
 
 Output routing, precise EQ/crossover editors, Copy Parameters, mono summing, speaker/subwoofer Quick Controls and Preset Tools remain included. Input EQ is under **Effects**; output EQ/crossover is under **Outputs > channel**.
 
-[Download v1.5.1](https://github.com/CrawlingKingSn8ke/DSPi-ESP32-Front-Panel-Media-Player-SPDIF/releases/tag/v1.5.1) · [Release notes](RELEASE-NOTES-v1.5.1.md)
+[Download v1.6.0](https://github.com/CrawlingKingSn8ke/DSPi-ESP32-Front-Panel-Media-Player-SPDIF/releases/tag/v1.6.0) · [Release notes](RELEASE-NOTES-v1.6.0.md)
 
-The release includes `DSPi-ESP32-Front-Panel-v1.5.1-OTA.bin`, `DSPi-ESP32-Front-Panel-v1.5.1-Full.bin`, source and SHA-256 checksums. Earlier releases remain available for rollback.
+The release includes `DSPi-ESP32-Front-Panel-v1.6.0-OTA.bin`, `DSPi-ESP32-Front-Panel-v1.6.0-Full.bin`, source and SHA-256 checksums. Earlier releases remain available for rollback.
 
 ## Menu map
 
-The graphical sheets document the original Outputs/EQ layout. The additional v1.5.0 paths are listed below and in the v1.5.0 release notes.
+The graphical sheets document the original Outputs/EQ layout. See the text reference for the additional Pico Wireless and Bluetooth Now Playing paths.
 
 ![Main menus: Input, Music, Preset, Outputs, Effects and System](docs/menu-map/01-overview.png)
 
@@ -47,6 +41,9 @@ The graphical sheets document the original Outputs/EQ layout. The additional v1.
 - microSD card formatted as FAT32 or exFAT.
 
 ## DSPi compatibility
+
+- **Validated for the new features:** ESP Panel **v1.6.0**, Pico DSPi **v1.1.7-beta3**, and Windows Console **v1.1.7-beta3**. The panel and DSPi use separate version numbers; updating the ESP does not update the Pico.
+- **Bluetooth Now Playing:** requires the radio-equipped Pico 2 W, the beta3 DSPi firmware and the Bluetooth source selected on DSPi. Pair the phone with the Pico, not the front panel. Track details, progress and transport controls depend on what the phone's app reports.
 
 - DSPi firmware v1.1.5/V28 and compatible v1.1.6 builds: four S/PDIF inputs and verified runtime notifications are supported.
 - Sub Synth requires compatible DSPi v1.1.6-beta3 or newer firmware with the extended control commands.
@@ -87,14 +84,14 @@ Power encoder modules from 3.3 V, not 5 V.
 
 ## Flash on Windows
 
-1. Download the latest v1.5.1 release source or clone `main`.
+1. Download the latest v1.6.0 release source or clone `main`.
 2. Install Python 3 if `py --version` does not show a version.
 3. Connect the ESP32-S3-LCD-2 by USB.
 4. Close Arduino Serial Monitor and any program using the COM port.
 5. Open PowerShell in the project folder and run:
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Flash-DSPi-Front-Panel-v1.5.1.ps1"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Flash-DSPi-Front-Panel-v1.6.0.ps1"
 ```
 
 Supply the correct serial port with `-Port COM7` (replace COM7 with your port). Without `-Port`, the script uses COM10. It installs the required build tools when needed, compiles the firmware and performs a clean flash.
@@ -102,7 +99,7 @@ Supply the correct serial port with `-Port COM7` (replace COM7 with your port). 
 To update only the application while preserving BLE pairing and panel settings:
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Flash-DSPi-Front-Panel-v1.5.1.ps1" -PreserveSettings
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Flash-DSPi-Front-Panel-v1.6.0.ps1" -PreserveSettings
 ```
 
 A clean flash erases BLE pairing, learned key mappings, brightness, screen-power settings and shortcut assignments. After a clean flash, disconnect all power for at least 10 seconds before reconnecting.
@@ -112,7 +109,7 @@ A clean flash erases BLE pairing, learned key mappings, brightness, screen-power
 Run:
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Build-DSPi-Front-Panel-v1.5.1.ps1"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Build-DSPi-Front-Panel-v1.6.0.ps1"
 ```
 
 The script installs or verifies:
@@ -128,7 +125,7 @@ The Arduino sketch retains its historical v1.1.2 directory name so the existing 
 firmware\DSPi_ESP32_Front_Panel_v1_1_2\DSPi_ESP32_Front_Panel_v1_1_2.ino
 ```
 
-The v1.5.1 wrappers use the version-neutral build engine and name generated artifacts as v1.5.1. The historical sketch-directory name is unchanged.
+The v1.6.0 wrappers use the shared build engine. The historical sketch-directory name is unchanged.
 
 Board profile:
 
@@ -168,7 +165,7 @@ Restrictions:
 
 The first installation must use the full USB image. After that, future application updates can be installed from the panel's local Wi-Fi page while preserving BLE bonds, remote mappings, presets and screen settings. An SD card is not required for firmware updates.
 
-1. Download `DSPi-ESP32-Front-Panel-v1.5.1-OTA.bin` from the [latest release](https://github.com/CrawlingKingSn8ke/DSPi-ESP32-Front-Panel-Media-Player-SPDIF/releases/latest).
+1. Download `DSPi-ESP32-Front-Panel-v1.6.0-OTA.bin` from the [latest release](https://github.com/CrawlingKingSn8ke/DSPi-ESP32-Front-Panel-Media-Player-SPDIF/releases/latest).
 2. Stop or pause local music playback.
 3. Open **System > WiFi > Transfer/Update** on the panel and confirm **Start**.
 4. Use the displayed connection details or QR code, then open the displayed browser address.
@@ -178,7 +175,7 @@ The first installation must use the full USB image. After that, future applicati
 8. After the restart, switch off or disconnect all power for at least 10 seconds, then power the unit back on before using the media player. A software restart does not power-cycle the SD card, so this step is required for a reliable SD remount.
 
 > [!WARNING]
-> Never upload `DSPi-ESP32-Front-Panel-v1.5.1-Full.bin` through the browser. The 16 MB full image is only for USB installation or recovery at address `0x0`.
+> Never upload `DSPi-ESP32-Front-Panel-v1.6.0-Full.bin` through the browser. The 16 MB full image is only for USB installation or recovery at address `0x0`.
 
 ## Wi-Fi Music Transfer
 

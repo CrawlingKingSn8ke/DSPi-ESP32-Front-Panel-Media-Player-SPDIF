@@ -15,10 +15,6 @@
 
 #include "hub_internal.h"
 
-/* REQ_SET_ALL_PARAMS: the bulk SET, which the UART carries in one frame and
- * the firmware accepts above the 64-byte limit for other SETs. */
-#define REQ_SET_ALL_PARAMS 0xA1
-
 /* Notification sources that a Link client's write produces (Link spec 8.3):
  * HOST_SET, BULK_SET and UART. */
 #define SOURCE_HOST_SET 1
@@ -203,6 +199,11 @@ static uint8_t admission_status(const hub_t *hub, const hub_session_t *session,
     if (command->length > LINK_MAX_PAYLOAD_BYTES) {
         return LINK_STATUS_TOO_LARGE;
     }
+    // Never dispatch a command from the other firmware generation, even for
+    // an admin. Many command numbers have been reused on different pages.
+    if ((hub->device.protocol_major != 0) != ((command->index & 0xff00u) != 0)) {
+        return LINK_STATUS_DENIED;
+    }
     if (!link_policy_role_allows(session->role, class_)) {
         return LINK_STATUS_DENIED;
     }
@@ -212,17 +213,17 @@ static uint8_t admission_status(const hub_t *hub, const hub_session_t *session,
     if (session->commands_in_flight >= LINK_MAX_INFLIGHT) {
         return LINK_STATUS_RATE_LIMITED;
     }
-    if (command->is_get && command->length > HUB_UPDATE_MAX_GET_BYTES &&
+    if (command->is_get && (command->length == 0 || command->length > HUB_UPDATE_MAX_GET_BYTES) &&
         hub_update_in_progress(hub)) {
         return DSPI_STATUS_BUSY; /* Not run; retry once the update is over */
     }
-    if (!command->is_get && command->request != REQ_SET_ALL_PARAMS &&
-        command->length > DSPI_UART_MAX_SET_PAYLOAD_BYTES) {
+    const uint16_t id = link_policy_command_id(command->request,command->index);
+    if (!link_uart_shape_allows(id,command->is_get,command->value,command->length)) {
         /* The firmware refuses this on its UART (Link spec 9.2); answer as
          * it would, without spending the link on it. */
         return DSPI_STATUS_OVERSIZE;
     }
-    if (!command->is_get && command->request == REQ_SET_ALL_PARAMS && hub->bulk_set_busy) {
+    if (!command->is_get && link_uart_bulk_set(id) && hub->bulk_set_busy) {
         return LINK_STATUS_RATE_LIMITED; /* The one bulk SET buffer is in use */
     }
     return DSPI_STATUS_OK;
@@ -237,7 +238,8 @@ static uint8_t enqueue_command(hub_t *hub, int slot, hub_session_t *session,
     if (entry == NULL) {
         return LINK_STATUS_RATE_LIMITED;
     }
-    const bool is_bulk_set = !command->is_get && command->request == REQ_SET_ALL_PARAMS;
+    const bool is_bulk_set = !command->is_get &&
+        link_uart_bulk_set(link_policy_command_id(command->request,command->index));
     entry->kind = HUB_WORK_CLIENT_COMMAND;
     entry->slot = slot;
     entry->session_id = session->id;
@@ -287,7 +289,8 @@ void hub_commands_handle_frame(hub_t *hub, int slot, const uint8_t *data, size_t
         return;
     }
 
-    const link_class_t class_ = link_policy_class(command.request, command.is_get);
+    const link_class_t class_ =
+        link_policy_class(link_policy_command_id(command.request,command.index),command.is_get);
     uint8_t status = admission_status(hub, session, &command, class_);
     if (status == DSPI_STATUS_OK) {
         status = enqueue_command(hub, slot, session, &command, class_);

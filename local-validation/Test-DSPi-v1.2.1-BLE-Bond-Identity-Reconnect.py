@@ -75,9 +75,13 @@ class BleBondIdentityReconnectContracts(unittest.TestCase):
 
     def test_audio_protection_for_background_reconnect_is_unchanged(self):
         body = function_body("void pollBleRemote()\n{")
-        self.assertIn("audioCritical && bleScanActive", body)
-        self.assertIn("bleScanPurpose == BLE_SCAN_RECONNECT", body)
-        self.assertIn('Serial.println("BLE RECONNECT: deferred during audio playback")', body)
+        # Check that playback or setup cancels an active *background* scan,
+        # rather than requiring a particular diagnostic message.
+        self.assertRegex(
+            body,
+            r"if \(\(audioCritical \|\| setupScanSuspended\) && bleScanActive &&\s+"
+            r"bleScanPurpose == BLE_SCAN_RECONNECT\) \{\s+resetBleScanState\(true\);",
+        )
 
     def test_reconnect_scan_is_continuous_and_passive(self):
         self.assertIn("#define BLE_RECONNECT_SCAN_MS 0", INO)

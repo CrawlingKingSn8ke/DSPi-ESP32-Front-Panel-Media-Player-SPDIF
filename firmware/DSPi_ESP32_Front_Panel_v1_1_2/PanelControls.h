@@ -57,7 +57,12 @@ inline ChannelMap channelMap(Profile profile) {
 inline bool knownMap(const ChannelMap &m) {
   return (m.inputs == 8 && m.outputs == 9 && m.stereoPairs == 4) ||
          (m.inputs == 2 && m.outputs == 5 && m.stereoPairs == 2) ||
+         (m.inputs == 8 && m.outputs == 8 && m.stereoPairs == 4) ||
+         (m.inputs == 2 && m.outputs == 4 && m.stereoPairs == 2) ||
          (m.inputs == 2 && m.outputs == 9 && m.stereoPairs == 4 && !m.writable);
+}
+inline bool hasDedicatedPdm(const ChannelMap &m) {
+  return knownMap(m) && m.outputs == 2 * m.stereoPairs + 1;
 }
 inline bool inputEqId(const ChannelMap &m, uint8_t input, uint8_t &id) {
   if (!knownMap(m) || input >= m.inputs) return false;
@@ -73,7 +78,8 @@ inline bool outputLocalId(const ChannelMap &m, uint8_t eqId, uint8_t &id) {
 }
 inline bool outputPinSlot(const ChannelMap &m, uint8_t output, uint8_t &slot) {
   if (!knownMap(m) || output >= m.outputs) return false;
-  slot = output == m.outputs - 1 ? m.stereoPairs : static_cast<uint8_t>(output / 2);
+  slot = (hasDedicatedPdm(m) && output == m.outputs - 1)
+      ? m.stereoPairs : static_cast<uint8_t>(output / 2);
   return true;
 }
 inline bool bandTarget(const ChannelMap &m, uint8_t eqId, uint8_t band) {
@@ -507,6 +513,7 @@ inline Result checkPairFormat(const ChannelMap &m, uint8_t pair, uint8_t format,
 inline Result checkOutputEnable(const ChannelMap &m, uint8_t output, uint16_t enabledOutputs) {
   if (!m.writable || !knownMap(m)) return Result::Unsupported;
   if (output >= m.outputs || (enabledOutputs >> m.outputs)) return Result::InvalidTarget;
+  if (!hasDedicatedPdm(m)) return Result::Ok;
   const uint16_t pdmBit = uint16_t(1) << (m.outputs - 1);
   const uint16_t workerBits = static_cast<uint16_t>(((uint16_t(1) << (m.outputs - 1)) - 1) & ~uint16_t(3));
   if ((output == m.outputs - 1 && (enabledOutputs & workerBits)) ||

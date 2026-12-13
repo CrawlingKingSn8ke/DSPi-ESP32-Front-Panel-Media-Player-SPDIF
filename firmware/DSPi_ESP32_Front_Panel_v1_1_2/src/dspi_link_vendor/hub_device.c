@@ -20,6 +20,10 @@
 #define REQ_GET_STATUS 0x50
 #define REQ_GET_ALL_PARAMS 0xA0
 #define STATUS_COMBINED_FRAME 9 /* REQ_GET_STATUS wValue for the meter frame */
+#define PAGED_STORE_ALL_PARAMS 0x0240u
+#define PAGED_MEAS_LEVELS 0x0910u
+#define PAGED_V38_BYTES 5920u
+#define PAGED_V38_VERSION 38u
 
 /* The v2 notification packet (notification_protocol_v2_spec.md). */
 #define PACKET_VERSION_2 2
@@ -89,6 +93,13 @@ cJSON *hub_device_json(const hub_t *hub)
         cJSON_AddNumberToObject(object, "fw_beta", device->identity.platform[6]);
     }
     cJSON_AddNumberToObject(object, "outputs", device->identity.platform[3]);
+    if (device->protocol_major) {
+        cJSON *protocol = cJSON_AddObjectToObject(object, "protocol");
+        if (protocol) {
+            cJSON_AddNumberToObject(protocol, "major", device->protocol_major);
+            cJSON_AddNumberToObject(protocol, "minor", device->protocol_minor);
+        }
+    }
     if (device->header_known) {
         cJSON_AddNumberToObject(object, "inputs", device->inputs);
         cJSON_AddNumberToObject(object, "wire_version", device->wire_version);
@@ -170,11 +181,15 @@ static void forget_device(hub_t *hub)
  * its wire_version and inputs. */
 static void start_snapshot_read(hub_t *hub);
 
-void hub_device_found(hub_t *hub, const dspi_identity_t *identity, uint32_t baud)
+static void device_found(hub_t *hub,const dspi_identity_t *identity,uint32_t baud,
+                         const char *board_name,uint8_t major,uint8_t minor)
 {
     hub_device_t *device = &hub->device;
     const bool known = device->state != HUB_DEVICE_ABSENT;
-    const bool same_device = known && strcmp(device->identity.serial, identity->serial) == 0;
+    const bool same_device = known && strcmp(device->identity.serial, identity->serial) == 0 &&
+        device->protocol_major == major && device->protocol_minor == minor &&
+        device->identity.platform_length == identity->platform_length &&
+        memcmp(device->identity.platform,identity->platform,identity->platform_length) == 0;
 
     if (known && !same_device) {
         forget_device(hub); /* Another board was swapped in (bridge spec 7.6) */
@@ -184,12 +199,22 @@ void hub_device_found(hub_t *hub, const dspi_identity_t *identity, uint32_t baud
     device->baud = baud;
     device->state = HUB_DEVICE_ONLINE;
     device->seq_known = false;
+    device->protocol_major = major;
+    device->protocol_minor = minor;
+    if (major) {
+        device->inputs = identity->platform[0] ? 8 : 2;
+        device->channels = (uint8_t)(device->inputs + identity->platform[3]);
+        device->wire_version = PAGED_V38_VERSION;
+        device->header_known = true;
+        if (board_name && board_name[0]) snprintf(device->name,sizeof(device->name),"%.32s",board_name);
+        else snprintf(device->name,sizeof(device->name),"DSPi %.4s",identity->serial+12);
+    }
 
     if (same_device) {
         broadcast_device(hub, "device.changed");
         broadcast_resync(hub, LINK_RESYNC_REATTACHED);
     } else {
-        if (!hub->io.load_device_name(hub->io.context, identity->serial, device->name,
+        if (!major && !hub->io.load_device_name(hub->io.context, identity->serial, device->name,
                                       sizeof(device->name))) {
             /* "DSPi" and the serial's last four characters (bridge spec 8.7). */
             const size_t serial_length = strlen(identity->serial);
@@ -215,6 +240,29 @@ void hub_device_found(hub_t *hub, const dspi_identity_t *identity, uint32_t baud
     hub->snapshot.valid = false;
     hub->snapshot.read_tag = 0;
     start_snapshot_read(hub);
+}
+
+void hub_device_found(hub_t *hub,const dspi_identity_t *identity,uint32_t baud)
+{
+    if (!identity || identity->platform_length > sizeof(identity->platform)) return;
+    device_found(hub,identity,baud,NULL,0,0);
+}
+
+bool hub_device_found_paged(hub_t *hub,const dspi_identity_t *identity,uint32_t baud,
+                            const char *board_name,uint8_t major,uint8_t minor)
+{
+    if (!identity || major != 1 || !identity->uart_live ||
+        identity->platform_length != sizeof(identity->platform) ||
+        identity->platform[0]>1 || identity->platform[1]!=1 ||
+        identity->platform[2]!=0x17 || identity->platform[4]!=1 || identity->platform[5]!=7 ||
+        identity->platform[3]!=(identity->platform[0]?8:4) ||
+        identity->serial[16]!='\0') return false;
+    for (size_t i=0;i<16;++i) {
+        const unsigned char c=(unsigned char)identity->serial[i];
+        if (!((c>='0'&&c<='9')||(c>='A'&&c<='F')||(c>='a'&&c<='f'))) return false;
+    }
+    device_found(hub,identity,baud,board_name,major,minor);
+    return true;
 }
 
 void hub_device_lost(hub_t *hub)
@@ -324,8 +372,9 @@ static uint32_t submit_status_read(hub_t *hub)
     /* The meter frame is 2 x channels + 7 bytes (Link spec 7.6). */
     const dspi_request_t status_read = {
         .is_get = true,
-        .request = REQ_GET_STATUS,
-        .value = STATUS_COMBINED_FRAME,
+        .request = hub->device.protocol_major ? (uint8_t)PAGED_MEAS_LEVELS : REQ_GET_STATUS,
+        .index = hub->device.protocol_major ? (PAGED_MEAS_LEVELS & 0xff00u) : 0,
+        .value = hub->device.protocol_major ? 0 : STATUS_COMBINED_FRAME,
         .length = (uint16_t)(2 * hub->device.channels + 7),
     };
     const uint32_t tag = hub_submit_own(hub, HUB_WORK_SNAPSHOT_STATUS, &status_read, true, NULL);
@@ -352,7 +401,10 @@ static void start_snapshot_read(hub_t *hub)
         /* Clear `stale` now: a change during the read marks it stale again. */
         snapshot->stale = false;
         const dspi_request_t bulk_read = {
-            .is_get = true, .request = REQ_GET_ALL_PARAMS, .length = 0};
+            .is_get = true,
+            .request = hub->device.protocol_major ? (uint8_t)PAGED_STORE_ALL_PARAMS : REQ_GET_ALL_PARAMS,
+            .index = hub->device.protocol_major ? (PAGED_STORE_ALL_PARAMS & 0xff00u) : 0,
+            .length = hub->device.protocol_major ? PAGED_V38_BYTES : 0};
         snapshot->read_tag = hub_submit_own(hub, HUB_WORK_SNAPSHOT_BULK, &bulk_read, true, NULL);
     }
     if (snapshot->read_tag == 0) {
@@ -476,6 +528,21 @@ static void serve_snapshot_waiters(hub_t *hub)
     }
 }
 
+static bool paged_snapshot_shape(const hub_device_t *device,hub_work_kind_t kind,
+                                 const dspi_reply_t *reply)
+{
+    if (!reply->payload) return false;
+    const uint8_t *b=reply->payload;
+    if (kind==HUB_WORK_SNAPSHOT_BULK) {
+        return reply->length==PAGED_V38_BYTES && b[0]==PAGED_V38_VERSION &&
+            b[1]==device->identity.platform[0] && b[2]==device->channels &&
+            b[3]==device->identity.platform[3] && b[4]==device->inputs && b[5]==12 &&
+            (uint16_t)(b[6]|(uint16_t)b[7]<<8)==PAGED_V38_BYTES;
+    }
+    return reply->length==(uint16_t)(2*device->channels+7) &&
+        b[reply->length-1]<=device->inputs;
+}
+
 void hub_snapshot_on_reply(hub_t *hub, const hub_pending_t *work, const dspi_reply_t *reply)
 {
     hub_snapshot_t *snapshot = &hub->snapshot;
@@ -486,6 +553,12 @@ void hub_snapshot_on_reply(hub_t *hub, const hub_pending_t *work, const dspi_rep
     if (reply->kind != DSPI_REPLY_ANSWERED || reply->status != DSPI_STATUS_OK) {
         snapshot->stale = true;
         fail_snapshot_waiters(hub, "busy", "the DSPi did not answer the snapshot read");
+        return;
+    }
+    if (hub->device.protocol_major && !paged_snapshot_shape(&hub->device,work->kind,reply)) {
+        snapshot->valid = false;
+        snapshot->stale = true;
+        fail_snapshot_waiters(hub,"bad_snapshot","invalid DSPi V38 settings or meter reply");
         return;
     }
 

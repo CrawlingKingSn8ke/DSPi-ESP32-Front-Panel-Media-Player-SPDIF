@@ -30,9 +30,31 @@ typedef enum {
     LINK_ROLE_ADMIN,
 } link_role_t;
 
-/* The class of `request` sent in one direction, from the generated table
- * (link_policy_table.h, private to this component). */
-link_class_t link_policy_class(uint8_t request, bool is_get);
+/* Classify the complete command ID. Page zero uses the legacy table. */
+link_class_t link_policy_class(uint16_t id, bool is_get);
+
+static inline uint16_t link_policy_command_id(uint8_t request, uint16_t index)
+{
+    return (uint16_t)((index & 0xff00u) | request);
+}
+
+/* Shape only; this grants neither authorization nor device attachment. */
+static inline bool link_uart_bulk_set(uint16_t id)
+{
+    return id == 0x00a1u || id == 0x0240u;
+}
+
+static inline bool link_uart_shape_allows(uint16_t id,bool get,uint16_t address,uint16_t length)
+{
+    if (id == 0x0240u)
+        return address == 0 && (get ? length <= 5920u : length == 5920u);
+    if (id < 0x100u) {
+        if (get && id == 0x00a0u) return length <= 8192u;
+        if (!get && id == 0x00a1u) return length <= 8192u;
+        return length <= (get ? 132u : 64u);
+    }
+    return length <= (get ? 256u : 64u);
+}
 
 /* True when `role` may send a command of `class_`: a viewer reads, control
  * also controls, and admin may do anything. */

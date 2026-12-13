@@ -129,6 +129,8 @@ typedef struct {
     uint32_t baud;
     uint32_t offline_since_ms;
     bool header_known; /* The bulk header below has been read */
+    uint8_t protocol_major; /* 0: legacy unpaged commands */
+    uint8_t protocol_minor;
     uint8_t wire_version;
     uint8_t channels;
     uint8_t inputs;
@@ -289,6 +291,10 @@ void hub_session_closed(hub_t *hub, int slot);
  * device is announced, the same one coming back is a re-attach (bridge
  * spec 7.6). */
 void hub_device_found(hub_t *hub, const dspi_identity_t *identity, uint32_t baud);
+/* Only call with a transport-verified V38 identity. This path is exercised
+ * separately until the ESP worker and local controls can share a paged hub. */
+bool hub_device_found_paged(hub_t *hub,const dspi_identity_t *identity,uint32_t baud,
+                           const char *board_name,uint8_t protocol_major,uint8_t protocol_minor);
 
 /* The DSPi stopped answering: it goes offline, and is removed if it does
  * not return within LINK_OFFLINE_HANDLE_RETAIN_MS. */

@@ -24,7 +24,8 @@ inline bool safeAdjust(float current,int direction,float step,float minimum,floa
 }
 inline float maxDelayMs(const PanelControls::ChannelMap &map,uint8_t output,float rate){
   if(!map.writable||!PanelControls::knownMap(map)||output>=map.outputs||!PanelControls::finite(rate)||rate<=0)return 0;
-  const unsigned samples=(map.outputs==9?2047u:1023u)-(output==map.outputs-1?128u:0u);
+  const unsigned samples=(map.inputs==8?2047u:1023u)-
+    (PanelControls::hasDedicatedPdm(map)&&output==map.outputs-1?128u:0u);
   return samples*1000.0f/rate;
 }
 struct Roles { uint16_t left=0,right=0,subs=0; };

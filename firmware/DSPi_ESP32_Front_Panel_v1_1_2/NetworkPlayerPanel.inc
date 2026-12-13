@@ -11,7 +11,7 @@ struct Services {
  static Stream& log(){return Serial;}
  static bool routeCallback(uint32_t rate,void*){return mediaRouteCallback(rate,nullptr);}
  static void detachSd(){cancelMediaTrackTransition();cancelMediaArtworkRequest(true);mediaTerminalFinalizePending=false;mediaRouteRestorePending=false;mediaRouteRestoreRetryAt=0;mediaQueueCount=0;mediaQueueIndex=-1;mediaCurrentPath[0]=0;mediaPlaybackSuspended=false;}
- static bool sourceMatches(){return dspi.connected&&dspi.source==MEDIA_DSPI_SPDIF_SOURCE;}
+ static bool sourceMatches(){return mediaRoute.paged ? mediaRoute.active&&(!directCoreUsable()||(!strcmp(mediaRoute.pagedSerial,directPagedStatus.serial)&&directPagedStatus.source==uint8_t(MEDIA_DSPI_SPDIF_SOURCE))) : dspi.connected&&dspi.source==MEDIA_DSPI_SPDIF_SOURCE;}
  static bool storageQuiet(){return !__atomic_load_n(&mediaArtworkWorkerBusy,__ATOMIC_ACQUIRE);}
  static bool writeVolume(uint8_t){return false;}static bool writeMute(bool){return false;}
  static void volume(float& db,bool& muted){db=PanelHomeVolume::level(homeVolumeDisplay,true,dspi.volumeDb,dspi.masterVolumeDb);muted=PanelHomeVolume::muted(homeVolumeDisplay,true,dspi.muted,dspi.masterVolumeDb);}

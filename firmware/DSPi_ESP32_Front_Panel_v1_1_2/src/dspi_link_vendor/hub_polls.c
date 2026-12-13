@@ -190,7 +190,16 @@ static int read_requests(hub_t *hub, int slot, int id, const cJSON *polls,
             hub_reply_error(hub, slot, id, "bad_request", problem);
             return 0;
         }
-        if (link_policy_class(requests[i].key.request, true) != LINK_CLASS_READ) {
+        const hub_poll_key_t *key=&requests[i].key;
+        const bool paged=hub->device.protocol_major!=0;
+        const uint16_t command=link_policy_command_id(key->request,key->index);
+        if (paged!=((key->index & 0xff00u)!=0) ||
+            (paged && (command==0x0240u || command==0x0241u))) {
+            hub_reply_error(hub,slot,id,"denied","poll is not available on this firmware; use snapshot for bulk");
+            return 0;
+        }
+        if (!link_uart_shape_allows(command,true,key->value,key->length) ||
+            link_policy_class(command,true) != LINK_CLASS_READ) {
             hub_reply_error(hub, slot, id, "denied", "only commands classed read may be polled");
             return 0;
         }

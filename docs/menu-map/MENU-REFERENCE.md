@@ -363,3 +363,13 @@ Context keys navigate menus and the player. Home D-pad actions are separate, con
   - Current → Proposed → confirm [CONFIRM] — Guarded changes use verified readback.
 
 Counts, GPIO choices and supported controls depend on the DSPi platform. Read-only or unavailable controls are not promised as editable.
+
+## v1.6.0: Pico Wireless
+
+On a radio-equipped Pico 2 W running DSPi v1.1.7-beta3:
+
+- **System → Pico Wireless → Wi-Fi**: on/off, saved network, IP address, signal and country. Use USB Console for provisioning.
+- **System → Pico Wireless → Bluetooth Audio**: receiver status and USB Console setup. **Now Playing** appears when Bluetooth is the selected input and is also available in the VU screen cycle.
+- **Bluetooth Now Playing**: rotate the encoder to highlight Previous, Play/Pause or Next and press to activate. The remote's Left, Select and Right act directly; volume retains the normal popup.
+
+On beta3, the **Hardware** menu reports hardware values; edit pins and clocks in Console. The dedicated PDM output is not shown for beta3.

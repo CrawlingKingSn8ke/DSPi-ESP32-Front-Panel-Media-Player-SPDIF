@@ -12,6 +12,8 @@
 #include <sstream>
 #include <iomanip>
 #include "../firmware/DSPi_ESP32_Front_Panel_v1_1_2/PanelControlMenus.h"
+#include "../firmware/DSPi_ESP32_Front_Panel_v1_1_2/DspiProtocolProfile.h"
+#include "../firmware/DSPi_ESP32_Front_Panel_v1_1_2/DspiPanelPagedAudio.h"
 #include "../firmware/DSPi_ESP32_Front_Panel_v1_1_2/SpectrumRta.h"
 #include "../firmware/DSPi_ESP32_Front_Panel_v1_1_2/UiReadability.h"
 class String {
@@ -27,9 +29,37 @@ enum InputSource:uint8_t{SRC_USB,SRC_OPTICAL,SRC_I2S,SRC_ADAT,SRC_OPTICAL2,SRC_O
 enum {VIEW_HOME,VIEW_MENU,VIEW_EDIT,VIEW_BLE};
 int uiView=VIEW_HOME;MenuPage menuPage=PAGE_MAIN;uint8_t menuIndex=0;bool editActive=false;
 struct Dspi {bool connected=true,muted=false,spdifNonAudio=false;float sampleRate=48000;uint8_t activePreset=0,spdifState=0,adatState=0;InputSource source=SRC_USB;uint16_t occupiedPresets=1;char presetNames[10][32]{};}dspi;
+DspiProtocol::CoreStatus directPagedStatus;
+DspiProtocol::PresetDirectory directPresetDirectory;
+uint32_t directPagedWorkerGeneration=0;
+bool directCoreUsable(){return directPagedStatus.valid;}
+void invalidateDirectPresetDirectory(){directPresetDirectory.valid=false;}
+static unsigned pagedPresetEdits=0;
+static const char *editDirectPagedPreset(uint8_t,bool,bool,const char*,bool){++pagedPresetEdits;return "Preset updated";}
+static PanelControlMenus::Reply exchangeDirectSourceName(void *,const PanelControlMenus::Frame &){return {};}
+static PanelControls::ChannelMap directPanelAudioMap(){return {8,8,4,true};}
+static float pagedDelay=2.0f;
+static uint8_t pagedEq[16]={1,0,0,0,0,0,122,68,0,0,128,63,0,0,0,0};
+static PanelControlMenus::Reply exchangeDirectPanelAudio(const PanelControlMenus::Frame &frame){
+  using namespace PanelControlMenus;
+  return DspiProtocol::exchangePagedPanelAudio(directPanelAudioMap(),frame,
+    [](const DspiProtocol::WireRequest &r,const uint8_t *bytes){
+      Reply reply{WireStatus::Ok,uint8_t(r.get?r.length:0),{}};
+      if(r.index==0x0500&&r.opcode==0x20&&r.get)reply.bytes[0]=1;
+      else if(r.index==0x0500&&r.opcode==0x23&&r.address==0){
+        if(r.get)PanelControls::putFloatLE(reply.bytes,pagedDelay);
+        else pagedDelay=wireFloat(bytes);
+      }else if(r.index==0x0600&&r.opcode==0x10&&r.address==0x0800){
+        if(r.get)memcpy(reply.bytes,pagedEq,16);else memcpy(pagedEq,bytes,16);
+      }else if(r.index==0x0500&&(r.opcode==0x31||r.opcode==0x22||r.opcode==0x21)&&r.get){}
+      else return Reply{WireStatus::Rejected,0,{}};
+      return reply;
+    });
+}
 struct Player {bool playing=false;bool active()const{return playing;}bool seeking()const{return false;}}mediaPlayerPoc;
 bool mediaPlaybackSuspended=false,mediaRouteRestorePending=false,mediaPresetRefreshPending=false,presetSaveCompletionPending=false,dspiRequestInFlight=false;
 char mediaCurrentPath[1]{};bool mediaTrackTransitionActive(){return false;}bool mediaPlaybackBufferLow(){return false;}bool wifiTransferExclusive(){return false;}void stopMediaPlayback(const char*){}
+bool networkMediaGuardQuiet(){return true;} // No network player in this fixture.
 struct Preferences {std::map<std::string,std::vector<uint8_t>> data;bool fail=false;std::string failKey;
   size_t getBytesLength(const char *k){return data[k].size();}size_t getBytes(const char *k,void *out,size_t n){if(data[k].size()!=n)return 0;memcpy(out,data[k].data(),n);return n;}
   size_t putBytes(const char*k,const void*p,size_t n){if(fail||failKey==k)return 0;data[k]=std::vector<uint8_t>((const uint8_t*)p,(const uint8_t*)p+n);return n;}
@@ -48,11 +78,12 @@ struct Font{}FontMedium;int16_t fontTextWidth(const Font&,const String &s){
   return s.length()*11;
 #endif
 }
+const Font &settingsListFont(){return FontMedium;}
 String presetText(){return String("P")+String(int(dspi.activePreset+1));}String inputSourceDisplayText(InputSource s){return String("Source ")+String(int(s));}String presetListLabel(uint8_t s){return String("P")+String(int(s+1));}bool inputSourceAvailable(InputSource s){return s<=SRC_MAX;}
 String presetName(uint8_t){return "Original";} // Match the sketch's existing global API.
 unsigned nowMs=1000;unsigned long millis(){return nowMs;}
 String lastToast;void showToast(const String &s){lastToast=s;}void drawMenu(){}void enterPage(MenuPage p){menuPage=p;menuIndex=0;editActive=false;uiView=VIEW_MENU;panelEnterPage(p);}
-enum DspiTxnResult{DSPI_TXN_OK,DSPI_TXN_ERROR,DSPI_TXN_TIMEOUT};
+enum DspiTxnResult{DSPI_TXN_OK,DSPI_TXN_ERROR,DSPI_TXN_TIMEOUT,DSPI_TXN_BUSY};
 struct Native {
   struct Call{bool get;uint8_t req;uint16_t value,len;bool replay;uint8_t bytes[32];};
   std::vector<Call> calls;uint8_t pin=2,pinStatus=0,spdifMask=1,platform=1,adatPin=255,rejectEq=255;bool muted=false;unsigned saveCount=0;bool dropSaveAck=false,watchMono=false,unsafeMono=false,failPlatform=false,failRta=false,notifyDuringRead=false,notifyDuringNameRead=false,echoOwn=false;uint32_t selectedRate=48000;char channelName[32]="Output";
@@ -68,7 +99,7 @@ DspiTxnResult dspiTransactionResult(bool get,uint8_t req,uint16_t value,uint16_t
   if(req==0x7e){memcpy(rx,"0123456789ABCDEF",16);size=16;}
   else if(req==0x7f){if(nativeWire.failPlatform)return DSPI_TXN_TIMEOUT;uint8_t b[]={nativeWire.platform,1,0x16,uint8_t(nativeWire.platform?9:5),1,6,1};memcpy(rx,b,7);size=7;}
   else if(req==0x0a){if(nativeWire.failRta)return DSPI_TXN_TIMEOUT;memset(rx,0,16);rx[0]=3;rx[1]=nativeWire.platform?8:2;rx[2]=nativeWire.platform?9:5;size=16;}
-  else if(req==0x86){memset(rx,0,52);rx[0]=20;rx[2]=11;rx[3]=79;size=52;}
+  else if(req==0x86){memset(rx,0,52);rx[0]=20;rx[1]=16;rx[2]=11;rx[3]=79;size=52;}
   else if(req==0x50){uint32_t n=2;memcpy(rx,&n,4);size=4;}
   else if(req==0xf6){uint8_t b[]={1,16,17,1,0,0,0,0};memcpy(rx,b,8);size=8;}
   else if(req==0x9c){memcpy(rx,nativeWire.channelName,32);size=32;}
@@ -91,6 +122,9 @@ DspiTxnResult dspiTransactionResult(bool get,uint8_t req,uint16_t value,uint16_t
   else if(req==0x90){++nativeWire.saveCount;nativeWire.occupied|=1u<<value;nativeWire.active=value;byte(0);if(nativeWire.dropSaveAck)return DSPI_TXN_TIMEOUT;}
   else if(req==0x94){strncpy(nativeWire.names[value],(const char*)tx,31);}
   else if(req==0x93){memcpy(rx,nativeWire.names[value],32);size=32;}
+  // This fixture represents a legacy board without device-global names.
+  // Do not fabricate a successful 32-byte name reply through the generic GET stub.
+  else if(req==0x55&&get){memset(rx,0,4);size=4;}
   else if(get){memset(rx,0,txLen);size=txLen;}
   if(nativeWire.notifyDuringRead&&get&&req==0x43){nativeWire.notifyDuringRead=false;uint8_t event[13]={2,2,0,8,0,0,1,0,1,0,0,0,1};panelNotification(event,13);}
   if(nativeWire.notifyDuringNameRead&&get&&req==0x9c){nativeWire.notifyDuringNameRead=false;uint8_t event[13]={2,2,0,10,0,0,1,0,1,0,0,0,1};panelNotification(event,13);}
@@ -114,9 +148,10 @@ static void passes(unsigned n){while(n--)pass();}
 static void select(uint8_t row){menuIndex=row;CHECK(panelSelect());}
 static void applyTestEdit(){panelApply();if(menuPage==PAGE_PANEL_NUMBER)select(2);}
 int main(){
-  strcpy(dspi.presetNames[0],"Original");passes(10);CHECK(nativeWire.calls.size()==1); // one boot identity read, then no Home polling
+  strcpy(dspi.presetNames[0],"Original");passes(10);CHECK(nativeWire.calls.size()==2);
+  CHECK(nativeWire.calls[0].req==0x7e&&nativeWire.calls[1].req==0x55); // Identity and one feature query, no ongoing polling.
   enterPage(PAGE_SPEAKERS);passes(12);CHECK(PanelRuntime::model.map.inputs==8&&PanelRuntime::model.activeInputs==2);CHECK(panelMenuCount(PAGE_SPEAKERS)==4);
-  strcpy(PanelRuntime::aliases.full[0],"TV");PanelRuntime::model.source=0;enterPage(PAGE_INPUT_NAME);select(0);CHECK(panelMenuCount(menuPage)==4);select(1);CHECK(editActive);for(unsigned i=0;i<4;++i)panelAdjust(1);applyTestEdit();CHECK(PanelRuntime::name.cursor==4);select(0);panelAdjust(1);applyTestEdit();select(2);CHECK(strcmp(PanelRuntime::aliases.full[0],"TV  A")==0);
+  strcpy(PanelRuntime::aliases.full[0],"TV");PanelRuntime::model.source=0;enterPage(PAGE_INPUT_NAME);select(0);CHECK(panelMenuCount(menuPage)==4);CHECK(!editActive);CHECK(lastToast=="Needs DSPi v1.1.6");CHECK(panelSourceLabel(0,"USB",false)=="USB");
   enterPage(PAGE_OUTPUTS);
   CHECK(PanelRuntime::model.roles.left==0);CHECK(menuPage==PAGE_OUTPUTS&&panelMenuCount(menuPage)==11);
   select(0);passes(10);select(3);CHECK(menuPage==PAGE_EQ_TARGET&&PanelRuntime::eqId()==8);select(0);select(0);passes(8);
@@ -128,6 +163,27 @@ int main(){
   enterPage(PAGE_I2S_CLOCKS);menuIndex=5;passes(6);select(5);CHECK(editActive);panelAdjust(1);CHECK(PanelRuntime::localValue==96000);applyTestEdit();select(3);passes(25);CHECK(nativeWire.selectedRate==96000&&nativeWire.muted);CHECK(lastToast=="Selected rate - still muted");
   nativeWire.muted=false;enterPage(PAGE_PRESET_TOOLS);select(1);passes(2);select(1);CHECK(menuPage==PAGE_PANEL_NAME);select(2);CHECK(menuPage==PAGE_PRESET_PREVIEW);select(6);CHECK(menuIndex==2);brightnessPercent=40;select(3);brightnessPercent=90;passes(35);
   CHECK(nativeWire.saveCount==1);CHECK(nativeWire.occupied==3&&nativeWire.active==1);CHECK(preferences.data["preset_ui1"][1]==40);CHECK(lastToast=="Save accepted");
+  dspi.connected=false;directPagedStatus.valid=true;directPagedStatus.activePreset=2;
+  strcpy(directPagedStatus.serial,"AC600BA9E6A6ED66");
+  enterPage(PAGE_PRESET_TOOLS);select(0);CHECK(menuPage==PAGE_PANEL_CONFIRM&&menuIndex==2);
+  directPagedStatus.serial[0]='B';select(3);CHECK(pagedPresetEdits==0&&lastToast=="DSPi changed - reopen");
+  select(2);select(0);select(3);CHECK(pagedPresetEdits==1&&menuPage==PAGE_PRESET);
+  directPagedStatus.rate=48000;directPagedStatus.activeInputs=2;
+  enterPage(PAGE_OUTPUTS);passes(11);
+  CHECK(PanelRuntime::model.map.outputs==8&&PanelRuntime::model.visibleInputs()==2);
+  CHECK(panelMenuName(PAGE_HARDWARE,1)=="S/PDIF Inputs");
+  CHECK(panelMenuCount(PAGE_HARDWARE)==7);
+  select(0);passes(8);select(2);CHECK(editActive);
+  CHECK(panelNameMove(1));panelAdjust(1);applyTestEdit();passes(10);CHECK(fabsf(pagedDelay-2.1f)<.001f);
+  select(3);CHECK(menuPage==PAGE_EQ_TARGET);select(0);select(0);passes(10);
+  select(2);CHECK(editActive);panelAdjust(1);applyTestEdit();passes(20);
+  CHECK(PanelControlMenus::wireFloat(pagedEq+4)==1001.0f);
+  uint8_t externalPatch[]={2,2,0,25,0xf0,2,16,0,1,0,0,0,1,0,0,0,0,0,122,68,0,0,128,63,0,0,0,0};
+  uint32_t pagedGeneration=PanelRuntime::generation;
+  panelPagedControlNotice(externalPatch,sizeof(externalPatch));
+  CHECK(PanelRuntime::generation==pagedGeneration+1);
+  directPagedStatus.valid=false;dspi.connected=true;passes(12);
+  CHECK(panelMenuName(PAGE_HARDWARE,1)=="PDM Out");
   const char *filterLabels[]={"Off","Peaking","Low Shelf","High Shelf","Low Pass","High Pass","Notch","All Pass","All Pass 1","Low Shelf 1","High Shelf 1","Linkwitz","Low Pass 1","High Pass 1"};for(unsigned t=0;t<14;++t)CHECK(strcmp(PanelRuntime::filterName(t),filterLabels[t])==0);
   PanelRuntime::groupJob=1;PanelRuntime::groupMask=3;PanelRuntime::groupAt=1;
   uint8_t presetEvent[8]={2,4,0,1,2,0,0,0};panelNotification(presetEvent,8);CHECK(PanelRuntime::groupJob==0);before=nativeWire.calls.size();passes(8);for(unsigned i=before;i<nativeWire.calls.size();++i)CHECK(nativeWire.calls[i].req!=0x76);

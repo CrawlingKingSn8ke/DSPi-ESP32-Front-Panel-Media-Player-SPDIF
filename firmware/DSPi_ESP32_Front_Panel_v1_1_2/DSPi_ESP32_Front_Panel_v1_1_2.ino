@@ -1,5 +1,5 @@
 /*
-  DSPi ESP32 Control Panel v1.5.1
+  DSPi ESP32 Control Panel v1.6.0
   Target DSPi firmware: compatible v1.1.6 (runtime version readback)
 
   Board:
@@ -78,6 +78,8 @@
 
 #include <Arduino.h>
 #include "DspiLinkHub.h"
+#include "DspiProtocolProfile.h"
+#include "DspiPanelPagedAudio.h"
 #include "DspiLinkControl.h"
 #include "DspiLinkSpectrum.h"
 #include <qrcode.h>
@@ -5308,7 +5310,8 @@ enum UiView {
   VIEW_CHANGE_OVERLAY,
   VIEW_WIFI_TRANSFER_CONFIRM,
   VIEW_WIFI_TRANSFER_ACTIVE,
-  VIEW_WIFI_TRANSFER_ERROR
+  VIEW_WIFI_TRANSFER_ERROR,
+  VIEW_BT_NOW_PLAYING
 };
 
 enum MenuPage {
@@ -5352,6 +5355,9 @@ enum MenuPage {
   PAGE_VOLUME_DISPLAY,
   PAGE_MUSIC_ROOT, PAGE_NETWORK_SERVERS, PAGE_NETWORK_BROWSER, PAGE_NETWORK_CONFIRM,
   PAGE_WIFI_SIGNAL,
+  PAGE_PICO_WIRELESS,
+  PAGE_PICO_WIFI,
+  PAGE_PICO_BLUETOOTH,
   PAGE_COUNT
 };
 #include "PanelControlRuntime.h"
@@ -5694,6 +5700,10 @@ struct MediaDspiRouteSnapshot {
   uint32_t activeRate = 0;
   uint8_t clockMode = 0;
   uint8_t rxPin = MEDIA_PICO_SPDIF_RX_PIN;
+  bool paged = false;
+  bool pagedOwnsSource = false;
+  uint8_t pagedLastSource = 1;
+  char pagedSerial[17]{};
 };
 
 MediaDspiRouteSnapshot mediaRoute;
@@ -5894,6 +5904,7 @@ uint16_t mediaArtworkWidth = 0;
 uint16_t mediaArtworkHeight = 0;
 
 bool mediaVolumeOverlayVisible = false;
+static bool bluetoothPhoneVolumeOverlay = false;
 unsigned long mediaVolumeOverlayUntil = 0;
 
 String mediaMarqueeIdentity;
@@ -6069,6 +6080,7 @@ enum VisualizerPage : uint8_t {
 
 VisualizerPage visualizerPage = VISUALIZER_SPECTRUM;
 struct StereoSpectrumState {
+  bool paged = false;
   bool probed = false;
   bool supported = false;
   bool configured = false;
@@ -6139,6 +6151,7 @@ UiView featureConfirmReturnView = VIEW_HOME;
 
 bool presetSaveConfirmYes = false;
 uint8_t presetSaveDestination = 0;
+static char presetHoldSerial[17]{};
 bool presetSaveCompletionPending = false;
 uint8_t presetSaveCompletionAttempts = 0;
 uint8_t presetSaveCompletionSlot = 0;
@@ -6307,6 +6320,14 @@ bool flushCanvasTryLocked(uint32_t timeoutMs);
 bool flushCanvasRegionTryLocked(int16_t x, int16_t y, int16_t w, int16_t h, uint32_t timeoutMs);
 void drawMenu();
 void drawMediaNowPlaying();
+void showMediaVolumeOverlay();
+bool bluetoothNowPlayingAvailable();
+void enterBluetoothNowPlaying();
+void drawBluetoothNowPlaying();
+void serviceBluetoothNowPlaying();
+bool rotateBluetoothNowPlaying(int detents);
+bool pressBluetoothNowPlaying();
+bool dispatchBluetoothNowPlaying(UiAction action);
 void drawWifiTransferConfirmation();
 void drawWifiTransferScreen();
 void drawWifiTransferError();
@@ -7559,8 +7580,9 @@ struct UartFrame {
   uint8_t type;
   uint8_t status;
   uint16_t length;
-  // RTA V3 per-channel band frames are 82 bytes. No all-channel bulk GETs.
-  uint8_t payload[96];
+  // Per-channel RTA and the 172-byte Bluetooth metadata reply only.
+  // Request-specific exact lengths still gate both direct and shared UART.
+  uint8_t payload[172];
 };
 
 enum DspiFrameReadResult : uint8_t {
@@ -7590,9 +7612,13 @@ enum DspiTxnResult : uint8_t {
 // Explicit prototypes prevent Arduino's auto-prototyper from placing these
 // declarations before the transport-specific types above.
 void acceptDspiNotification(const UartFrame &frame);
+static bool handlePagedOrUnidentifiedNotification(const uint8_t *payload,uint16_t length);
 DspiFrameReadResult dspiReadFrame(UartFrame &frame, uint16_t timeoutMs);
 bool dspiIsRecoveryMarker(const UartFrame &frame);
 bool dspiSynchronizeLegacyUart();
+static bool dspiReadDirectControl(const DspiProtocol::WireRequest &r, UartFrame &frame,
+                                  const uint8_t *payload);
+bool dspiIdentifyDirect();
 const char *dspiTxnResultText(DspiTxnResult result);
 DspiTxnResult dspiResultForStatus(uint8_t status);
 bool dspiResultCanRetry(DspiTxnResult result);
@@ -7622,27 +7648,10 @@ void dspiDrainRx()
 void dspiSendRequest(bool isGet, uint8_t request, uint16_t value,
                      uint16_t index, const uint8_t *payload, uint16_t length)
 {
-  uint8_t header[8];
-  header[0] = isGet ? UART_TYPE_GET : UART_TYPE_SET;
-  header[1] = request;
-  header[2] = (uint8_t)(value & 0xFF);
-  header[3] = (uint8_t)(value >> 8);
-  header[4] = (uint8_t)(index & 0xFF);
-  header[5] = (uint8_t)(index >> 8);
-  header[6] = (uint8_t)(length & 0xFF);
-  header[7] = (uint8_t)(length >> 8);
-
-  uint16_t crc = 0xFFFF;
-  for (uint8_t i = 0; i < sizeof(header); i++) crc = dspiCrc16Step(crc, header[i]);
-  if (!isGet && payload) {
-    for (uint16_t i = 0; i < length; i++) crc = dspiCrc16Step(crc, payload[i]);
-  }
-
-  DspiSerial.write(UART_SYNC);
-  DspiSerial.write(header, sizeof(header));
+  const auto frame = DspiProtocol::encodeSerialRequest({isGet, request, value, index, length}, payload);
+  DspiSerial.write(frame.header, sizeof(frame.header));
   if (!isGet && payload && length) DspiSerial.write(payload, length);
-  DspiSerial.write((uint8_t)(crc & 0xFF));
-  DspiSerial.write((uint8_t)(crc >> 8));
+  DspiSerial.write(frame.crc, sizeof(frame.crc));
   DspiSerial.flush();
 }
 
@@ -7660,6 +7669,7 @@ bool dspiReadByteUntil(uint8_t &value, unsigned long deadline)
 
 void acceptDspiNotification(const UartFrame &frame)
 {
+  if (handlePagedOrUnidentifiedNotification(frame.payload,frame.length)) return;
   panelNotification(frame.payload,frame.length);
   // A CRC-valid type-0x40 frame is never eligible to satisfy a request. The
   // full refresh is delayed so PRESET_LOADED/BULK_INVALIDATED cannot race the
@@ -7678,6 +7688,12 @@ void acceptDspiNotification(const UartFrame &frame)
 
 void acceptSharedDspiNotification(const uint8_t *payload, uint16_t length)
 {
+  const auto wire=DspiLink::transportStatus();
+  if (wire.pagedIdentityKnown) {
+    if (wire.present) DspiLink::hubNativeNotification(payload,length);
+    handlePagedOrUnidentifiedNotification(payload,length);
+    return;
+  }
   const bool mayBeNetworkWrite=DspiLink::hubExternalWritePossible();
   static DspiLink::NotificationSequence sequence;
   if(sequence.gap(payload,length)){
@@ -7828,10 +7844,613 @@ bool dspiSynchronizeLegacyUart()
   return false;
 }
 
+static DspiProtocol::CommandGate directProtocol;
+static bool directIdentityReady = false;
+static uint32_t directIdentityRetryAt = 0;
+static DspiProtocol::Profile directPagedProfile{};
+static DspiProtocol::CoreReadSweep directPagedSweep{};
+static DspiProtocol::CoreStatus directPagedStatus{};
+static uint32_t directPagedPollAt = 0;
+static uint8_t directPagedBusyRetries = 0;
+static bool directPagedUiDirty = false;
+static uint8_t pagedEffectIconKnown = 0;
+static uint8_t directInputMask = 1;
+static bool directPagedReload = false;
+static bool directPagedRefresh = false;
+static uint32_t directPagedLastPoll = 0;
+static uint32_t directPagedWorkerGeneration = 0;
+static DspiProtocol::PagedFeedbackQueue directPagedFeedback;
+static DspiLink::NotificationSequence directPagedNoticeSequence;
+static bool directPagedLastWasFeedback = false;
+static DspiProtocol::PresetDirectory directPresetDirectory{};
+static DspiProtocol::PresetDirectorySweep directPresetDirectorySweep{};
+static uint32_t directPresetPollAt=0;
+
+static void invalidateDirectPresetDirectory()
+{
+  directPresetDirectory={};
+  directPresetDirectorySweep={};
+  directPresetPollAt=0;
+}
+
+void dspiInvalidateDirectIdentity()
+{
+  if (directPagedProfile.layout == DspiProtocol::Layout::V38) mediaDspiSourcePrimed = false;
+  directIdentityReady = false;
+  directIdentityRetryAt = 0;
+  directProtocol.invalidate();
+  directPagedProfile = {};
+  directPagedSweep = {};
+  directPagedUiDirty |= directPagedStatus.valid;
+  directPagedStatus = {};
+  directPagedPollAt = 0;
+  directPagedBusyRetries = 0;
+  directInputMask = 1;
+  directPagedReload = false;
+  directPagedRefresh = false;
+  directPagedLastPoll = 0;
+  directPagedWorkerGeneration = 0;
+  directPagedFeedback.clear();
+  pagedEffectIconKnown = 0;
+  directPagedNoticeSequence.reset();
+  directPagedLastWasFeedback = false;
+  invalidateDirectPresetDirectory();
+}
+
+static void noteDirectPagedFeedback(uint8_t fields)
+{
+  if (fields&DspiProtocol::FeedbackReload) directPagedReload=true;
+  if (fields&DspiProtocol::FeedbackSweep) directPagedRefresh=true;
+  directPagedFeedback.add(fields&uint8_t(7u|DspiProtocol::FeedbackPreset|DspiProtocol::FeedbackSource),
+                          directPagedWorkerGeneration,millis());
+}
+
+static bool handlePagedOrUnidentifiedNotification(const uint8_t *payload,uint16_t length)
+{
+  if (directPagedProfile.layout != DspiProtocol::Layout::V38) {
+    if (DspiLink::transportOwnsUart()) return DspiLink::transportStatus().pagedIdentityKnown;
+    return !directIdentityReady;
+  }
+  // Never apply raw V38 bulk offsets to legacy state or treat a notice as
+  // readback. It only changes when we do the next exact, paged reads.
+  const auto action=DspiProtocol::pagedNoticeAction(payload,length);
+  panelPagedControlNotice(payload,length);
+  if (payload&&length>=4&&payload[0]==2&&directPagedNoticeSequence.gap(payload,length))
+    directPagedReload=true;
+  if (action==DspiProtocol::PagedNotice::Reload)
+    noteDirectPagedFeedback(uint8_t(DspiProtocol::FeedbackReload|DspiProtocol::FeedbackPreset));
+  if (action==DspiProtocol::PagedNotice::Refresh) {
+    const uint8_t changes=DspiProtocol::pagedNoticeFeedback(payload,length);
+    noteDirectPagedFeedback(changes ? changes : uint8_t(DspiProtocol::FeedbackSweep));
+  }
+  return true;
+}
+
+static bool dspiReadDirectControl(const DspiProtocol::WireRequest &r, UartFrame &frame,
+                                  const uint8_t *payload)
+{
+  if (DspiLink::transportOwnsUart()) return false;
+  if (r.get) {
+    if (!directProtocol.admits(r) &&
+        !DspiProtocol::pagedPanelAudioAllowed(directPagedProfile.channels,r,nullptr) &&
+        !DspiProtocol::pagedHardwareReadAllowed(directPagedProfile.channels,r) &&
+        !DspiProtocol::pagedEffectAllowed(directPagedProfile.channels,r,nullptr) &&
+        !DspiProtocol::pagedRadioAllowed(r,nullptr) &&
+        !DspiProtocol::pagedSpectrumAllowed(directPagedProfile.channels,r,nullptr)) return false;
+  } else {
+    if (!directPagedStatus.valid) return false;
+    if (!DspiProtocol::pagedPresetWriteAllowed(r,payload) &&
+        !DspiProtocol::pagedSourceNameWriteAllowed(r,payload) &&
+        !DspiProtocol::pagedPanelAudioAllowed(directPagedProfile.channels,r,payload) &&
+        !DspiProtocol::pagedEffectAllowed(directPagedProfile.channels,r,payload) &&
+        !DspiProtocol::pagedRadioAllowed(r,payload) &&
+        !DspiProtocol::pagedSpectrumAllowed(directPagedProfile.channels,r,payload)) {
+      DspiProtocol::CoreWrite w{r,{}};
+      if ((!payload && r.length) || r.length > sizeof(w.bytes)) return false;
+      if(r.length)memcpy(w.bytes,payload,r.length);
+      if (!DspiProtocol::coreWriteAllowed(directPagedProfile,w)) return false;
+    }
+  }
+  dspiSendRequest(r.get, r.opcode, r.address, r.index, payload, r.length);
+  const uint32_t deadline = millis() + DSPI_RESPONSE_TIMEOUT_MS;
+  const bool serialExpected = r.opcode == 0x21 && r.index == 0x0100;
+  const bool infoExpected = r.opcode == 0x10 && r.index == 0x0100;
+  while (int32_t(deadline - millis()) > 0) {
+    frame = {};
+    const auto result = dspiReadFrame(frame, uint16_t(max(1L, long(deadline - millis()))));
+    if (result != DSPI_FRAME_OK) return false;
+    if (frame.type == UART_TYPE_NOTIFY || (!serialExpected && dspiIsRecoveryMarker(frame))) continue;
+    if (frame.type != (r.get ? UART_RESP_GET : UART_RESP_SET)) return false;
+    // The GET envelope has no request ID. After a missed response, a
+    // successful paged INFO signature fences late binary status replies.
+    if (infoExpected && !frame.status &&
+        (frame.length != 16 || memcmp(frame.payload, "DSPi", 4))) continue;
+    return true;
+  }
+  return false;
+}
+
+bool dspiIdentifyDirect()
+{
+  if (directIdentityReady) return true;
+  if (directPagedProfile.layout != DspiProtocol::Layout::Unknown) return false;
+  const uint32_t now = millis();
+  if (directIdentityRetryAt && int32_t(now - directIdentityRetryAt) < 0) return false;
+  const auto found = DspiProtocol::discover(directProtocol,
+      [](const DspiProtocol::WireRequest &r, DspiProtocol::DiscoveryReply &reply) {
+        UartFrame frame{};
+        if (!dspiReadDirectControl(r, frame, nullptr) || frame.length > sizeof(reply.data)) return false;
+        reply.status = frame.status;
+        reply.length = frame.length;
+        memcpy(reply.data, frame.payload, frame.length);
+        return true;
+      }, &directPagedProfile);
+  directIdentityReady = found == DspiProtocol::DiscoveryResult::Legacy;
+  directIdentityRetryAt = directIdentityReady ? 0 : millis() + 1000;
+  if (found == DspiProtocol::DiscoveryResult::PagedV38) {
+    Serial.println("DSPi UART: beta3 V38 detected");
+  }
+  return directIdentityReady;
+}
+
+static void syncDirectPagedOwner()
+{
+  if (!DspiLink::transportOwnsUart()) {
+    if (directPagedWorkerGeneration) dspiInvalidateDirectIdentity();
+    return;
+  }
+  const auto link=DspiLink::transportStatus();
+  if (!link.pagedIdentityKnown) {
+    if (directPagedWorkerGeneration) dspiInvalidateDirectIdentity();
+    return;
+  }
+  if (directPagedWorkerGeneration==link.generation) return;
+  if (!directPagedWorkerGeneration && directIdentityRetryAt &&
+      int32_t(millis()-directIdentityRetryAt)<0) return;
+  dspiInvalidateDirectIdentity();
+  const bool rp2350=link.pagedIdentity.platform[0]==1;
+  const uint8_t outputs=link.pagedIdentity.platform[3];
+  DspiProtocol::Profile verified{};
+  verified.layout=DspiProtocol::Layout::V38;
+  verified.channels={uint8_t(rp2350?8:2),outputs,uint8_t(outputs/2),false};
+  directProtocol.acceptProbe(DspiProtocol::Probe::Paged);
+  if (!directProtocol.acceptPagedProfile(verified)) return;
+  directPagedProfile=verified;
+  directPagedWorkerGeneration=link.generation;
+}
+
+enum class PagedCoreExchange : uint8_t { Answered, Busy, Failed };
+static PagedCoreExchange exchangePagedCore(const DspiProtocol::WireRequest &r,UartFrame &frame,
+                                          const uint8_t *payload);
+static PagedCoreExchange exchangePagedCore(const DspiProtocol::WireRequest &r,UartFrame &frame,
+                                          const uint8_t *payload)
+{
+  if (!DspiLink::transportOwnsUart())
+    return dspiReadDirectControl(r,frame,payload)?PagedCoreExchange::Answered:PagedCoreExchange::Failed;
+  if (!directPagedWorkerGeneration) return PagedCoreExchange::Failed;
+  const dspi_request_t request{r.get,r.opcode,r.address,r.index,r.length,payload};
+  if (!DspiLink::hubAllowsLocal(request)) return PagedCoreExchange::Busy;
+  dspi_reply_t reply{};
+  const auto result=DspiLink::executePagedLocal(request,directPagedWorkerGeneration,
+      frame.payload,sizeof(frame.payload),reply);
+  if (result==DspiLink::LinkAdmission::Busy) return PagedCoreExchange::Busy;
+  if (result!=DspiLink::LinkAdmission::Accepted || reply.kind!=DSPI_REPLY_ANSWERED ||
+      reply.length>sizeof(frame.payload)) return PagedCoreExchange::Failed;
+  frame.status=reply.status;
+  frame.length=reply.length;
+  return PagedCoreExchange::Answered;
+}
+
+static void publishPagedStatusChanges(const DspiProtocol::CoreStatus &previous)
+{
+  const auto &live=directPagedStatus;
+  const bool preset=previous.valid&&previous.activePreset!=live.activePreset;
+  const bool source=previous.valid&&previous.source!=live.source;
+  if(!previous.valid||preset||source||previous.rate!=live.rate||
+     previous.userDb!=live.userDb||previous.masterDb!=live.masterDb||
+     previous.userMute!=live.userMute||strcmp(previous.sourceName,live.sourceName))directPagedUiDirty=true;
+  if(uiView==VIEW_BT_NOW_PLAYING&&previous.valid&&live.valid&&
+     previous.source==7&&live.source==7&&!preset&&previous.userDb!=live.userDb){
+    // Phone AVRCP changes DSPi User Volume, even if this panel's knob
+    // is configured to adjust Master Volume. Show the confirmed User level.
+    bluetoothPhoneVolumeOverlay=true;
+    showMediaVolumeOverlay();
+  }
+  if(uiView!=VIEW_HOME&&uiView!=VIEW_VISUALIZER&&uiView!=VIEW_CHANGE_OVERLAY)return;
+  if(preset&&live.activePreset<10){
+    showPresetChangeOverlay(live.activePreset);
+    if(source)queueSourceChangeAfterPreset(InputSource(live.source));
+  }else if(source){
+    if(uiView==VIEW_CHANGE_OVERLAY&&changeOverlayKind==CHANGE_OVERLAY_PRESET)
+      queueSourceChangeAfterPreset(InputSource(live.source));
+    else showSourceChangeOverlay(InputSource(live.source));
+  }
+}
+
+static void serviceDirectPagedStatus()
+{
+  syncDirectPagedOwner();
+  const uint32_t now = millis();
+  if (directPagedProfile.layout != DspiProtocol::Layout::V38 || dspiRequestInFlight ||
+      (DspiLink::transportOwnsUart()&&!directPagedWorkerGeneration)) return;
+  if (directPagedWorkerGeneration)
+    noteDirectPagedFeedback(DspiLink::takeHubPagedFeedback(directPagedWorkerGeneration));
+  if (directPagedReload) {
+    invalidateDirectPresetDirectory();
+    directPagedReload = false;
+    directPagedRefresh = true;
+  }
+  const uint8_t field=directPagedStatus.valid&&!directPagedLastWasFeedback
+      ? directPagedFeedback.next(directPagedWorkerGeneration,now) : 0;
+  if (directPagedPollAt && int32_t(now-directPagedPollAt)<0 &&
+      ((!directPagedRefresh&&!field) || directPagedBusyRetries ||
+       !directPagedLastPoll || uint32_t(now-directPagedLastPoll)<65)) return;
+  directPagedRefresh = false;
+  directPagedLastPoll = now;
+  auto request = directPagedSweep.request(directPagedProfile);
+  if(field==DspiProtocol::FeedbackPreset)request={true,0x14,0,0x0200,1};
+  else if(field==DspiProtocol::FeedbackSource)request={true,0x10,0,0x0300,1};
+  else if (field) {
+    const uint8_t opcode=field==DspiProtocol::FeedbackMaster ? 0x50 :
+        field==DspiProtocol::FeedbackUser ? 0x60 : 0x61;
+    request={true,opcode,0,0x0500,uint16_t(field==DspiProtocol::FeedbackMute?1:4)};
+  }
+  UartFrame frame{};
+  const bool initial = !directPagedStatus.valid;
+  const uint32_t feedbackRevision=directPagedFeedback.revision();
+  dspiRequestInFlight = true;
+  const auto exchange = exchangePagedCore(request,frame,nullptr);
+  dspiRequestInFlight = false;
+  if (exchange==PagedCoreExchange::Busy) {
+    directPagedPollAt=millis()+90;
+    return;
+  }
+  const bool read=exchange==PagedCoreExchange::Answered;
+  // A Windows Console USB transfer can temporarily hold the shared buffers.
+  // Retry the same read; do not turn each BUSY into a new bulk-header query.
+  if (read && (frame.status==CTRL_STATUS_BUSY||frame.status==0x04||frame.status==0x17) &&
+      !frame.length) {
+    if(directPagedBusyRetries<3)++directPagedBusyRetries;
+    directPagedPollAt = millis() + 95;
+    return;
+  }
+  directPagedBusyRetries = 0;
+  if (field) {
+    if (directPagedWorkerGeneration) {
+      const auto link=DspiLink::transportStatus();
+      if (!link.pagedIdentityKnown||link.generation!=directPagedWorkerGeneration) {
+        dspiInvalidateDirectIdentity();
+        return;
+      }
+    }
+    directPagedLastWasFeedback=true;
+    const auto previous=directPagedStatus;
+    if (read && !frame.status &&
+        directPagedSweep.mergeVerifiedLevel(field,frame.payload,frame.length,directPagedStatus)) {
+      // A staged SET can answer before its new source or slot is active.
+      // Keep checking until it actually changes or the short hint expires.
+      if((field!=DspiProtocol::FeedbackSource||previous.source!=directPagedStatus.source)&&
+         (field!=DspiProtocol::FeedbackPreset||previous.activePreset!=directPagedStatus.activePreset))
+        directPagedFeedback.confirm(field,feedbackRevision);
+      publishPagedStatusChanges(previous);
+    }
+    directPagedPollAt=millis()+70;
+    return; // Leave the ordinary source, name, preset and meter sweep intact.
+  }
+  directPagedLastWasFeedback=false;
+  const auto lastShown=directPagedStatus;
+  if (!read || frame.status ||
+      !directPagedSweep.accept(directPagedProfile, frame.payload, frame.length, directPagedStatus)) {
+    dspiInvalidateDirectIdentity();
+    directIdentityRetryAt = millis() + 1000;
+    return;
+  }
+  directPagedPollAt = millis() + 70;
+  if (directPagedWorkerGeneration && directPagedStatus.valid) {
+    const auto link=DspiLink::transportStatus();
+    if (!link.pagedIdentityKnown || link.generation!=directPagedWorkerGeneration ||
+        strcmp(link.pagedIdentity.serial,directPagedStatus.serial)) {
+      dspiInvalidateDirectIdentity();
+      directIdentityRetryAt=millis()+1000;
+      return;
+    }
+  }
+  if(request.index==0x0900)publishPagedStatusChanges(lastShown);
+  if (initial && directPagedStatus.valid) {
+    Serial.printf("DSPi UART: beta3 status: %s, source %u, %lu Hz, user %.2f dB, master %.2f dB, mute %u\n",
+                  directPagedStatus.serial, unsigned(directPagedStatus.source),
+                  (unsigned long)directPagedStatus.rate, directPagedStatus.userDb,
+                  directPagedStatus.masterDb, unsigned(directPagedStatus.userMute));
+  }
+}
+
+static bool directCoreUsable()
+{
+  if (!directPagedStatus.valid || directPagedProfile.layout!=DspiProtocol::Layout::V38) return false;
+  if (!DspiLink::transportOwnsUart()) return !directPagedWorkerGeneration;
+  const auto link=DspiLink::transportStatus();
+  return directPagedWorkerGeneration && link.pagedIdentityKnown &&
+      directPagedWorkerGeneration==link.generation;
+}
+
+static bool serviceDirectPresetDirectory()
+{
+  if (!directCoreUsable() || directPresetDirectory.valid || dspiRequestInFlight) return false;
+  const uint32_t now=millis();
+  if (directPresetPollAt && int32_t(now-directPresetPollAt)<0) return false;
+  const auto request=directPresetDirectorySweep.request();
+  UartFrame reply{};
+  dspiRequestInFlight=true;
+  const auto result=exchangePagedCore(request,reply,nullptr);
+  dspiRequestInFlight=false;
+  directPresetPollAt=millis()+120;
+  if (result==PagedCoreExchange::Busy || (result==PagedCoreExchange::Answered && reply.status==CTRL_STATUS_BUSY))
+    return false;
+  if (result!=PagedCoreExchange::Answered || reply.status || !directCoreUsable() ||
+      !directPresetDirectorySweep.accept(reply.payload,reply.length,directPresetDirectory)) {
+    invalidateDirectPresetDirectory();
+    directPresetPollAt=millis()+700;
+    return false;
+  }
+  return directPresetDirectory.valid;
+}
+
+static void directCoreWireLost()
+{
+  dspiInvalidateDirectIdentity();
+  directIdentityRetryAt = millis() + 1000;
+}
+
+static bool readDirectCoreBytes(const DspiProtocol::WireRequest &r, uint8_t *out)
+{
+  if (!directCoreUsable() || !r.get || !directProtocol.admits(r)) return false;
+  UartFrame frame{};
+  const auto result=exchangePagedCore(r,frame,nullptr);
+  if (result==PagedCoreExchange::Busy) return false;
+  if (result!=PagedCoreExchange::Answered) {
+    directCoreWireLost();
+    return false;
+  }
+  if (frame.status || frame.length != r.length) return false;
+  memcpy(out,frame.payload,frame.length);
+  return true;
+}
+
+static bool readDirectCoreValue(uint16_t id,uint8_t length,uint8_t *out)
+{
+  if (dspiRequestInFlight || !directCoreUsable()) return false;
+  dspiRequestInFlight = true;
+  const bool ok = readDirectCoreBytes({true,uint8_t(id),0,uint16_t(id & 0xff00),length},out);
+  dspiRequestInFlight = false;
+  return ok;
+}
+
+static PanelControlMenus::Reply exchangeDirectSourceName(void *,const PanelControlMenus::Frame &f)
+{
+  using namespace PanelControlMenus;
+  Reply out{};
+  if(!directCoreUsable()||f.value>=8)return out;
+  if(dspiRequestInFlight){out.status=WireStatus::Busy;return out;}
+  const DspiProtocol::WireRequest r{f.get,0x12,f.value,0x0300,f.length};
+  if(f.get?!directProtocol.admits(r):!DspiProtocol::pagedSourceNameWriteAllowed(r,f.bytes))return out;
+  UartFrame reply{};
+  dspiRequestInFlight=true;
+  const auto result=exchangePagedCore(r,reply,f.get?nullptr:f.bytes);
+  dspiRequestInFlight=false;
+  if(result==PagedCoreExchange::Busy ||
+     (result==PagedCoreExchange::Answered&&reply.status==CTRL_STATUS_BUSY)){
+    out.status=WireStatus::Busy;return out;
+  }
+  if(result!=PagedCoreExchange::Answered){directCoreWireLost();return out;}
+  if(!reply.status&&reply.length==(f.get?32:0)){
+    out.status=WireStatus::Ok;out.size=reply.length;
+    memcpy(out.bytes,reply.payload,out.size);
+  }
+  return out;
+}
+
+static PanelControlMenus::Reply exchangeDirectPanelAudio(const PanelControlMenus::Frame &f)
+{
+  using namespace PanelControlMenus;
+  if(!directCoreUsable())return {};
+  if(dspiRequestInFlight)return {WireStatus::Busy,0,{}};
+  auto map=directPagedProfile.channels;map.writable=true;
+  return DspiProtocol::exchangePagedPanelAudio(map,f,[](const DspiProtocol::WireRequest &r,const uint8_t *payload){
+    Reply out{};
+    UartFrame reply{};
+    dspiRequestInFlight=true;
+    const auto result=exchangePagedCore(r,reply,payload);
+    dspiRequestInFlight=false;
+    if(result==PagedCoreExchange::Busy ||
+       (result==PagedCoreExchange::Answered&&(reply.status==CTRL_STATUS_BUSY||reply.status==0x17))){
+      out.status=WireStatus::Busy;return out;
+    }
+    if(result!=PagedCoreExchange::Answered){directCoreWireLost();return out;}
+    if(reply.status){out.status=WireStatus::Rejected;return out;}
+    if(reply.length>sizeof(out.bytes))return out;
+    out.status=WireStatus::Ok;out.size=reply.length;
+    memcpy(out.bytes,reply.payload,out.size);return out;
+  });
+}
+
+static PanelControls::ChannelMap directPanelAudioMap()
+{
+  auto map=directPagedProfile.channels;map.writable=directCoreUsable();return map;
+}
+
+static void refreshDirectInputOptions()
+{
+  uint8_t spdif[7]{}, enabled[1]{}, bt[4]{};
+  uint8_t choices = 1;
+  if (readDirectCoreValue(0x0324,7,spdif))
+    choices |= DspiProtocol::coreSpdifSourceMask(spdif,7);
+  if (readDirectCoreValue(0x0334,1,enabled) && enabled[0]==1) choices |= 1u<<2;
+  if (directPagedProfile.channels.inputs==8 &&
+      readDirectCoreValue(0x0340,1,enabled) && enabled[0]==1) choices |= 1u<<3;
+  if (readDirectCoreValue(0x0d55,4,bt) && (bt[0]&1) && !(bt[1]&1)) choices |= 1u<<7;
+  if (directCoreUsable()) directInputMask = choices | (1u<<directPagedStatus.source);
+}
+
+struct PicoWirelessView {
+  bool fitted=false,enabledKnown=false,enabled=false,joinKnown=false,ipKnown=false;
+  bool ssidKnown=false,btKnown=false,countryKnown=false,confirm=false,previous=false;
+  uint8_t joinState=0,bt=0,step=0;
+  int8_t rssi=0;
+  uint8_t ip[4]{};
+  char serial[17]{},ssid[33]{},country[3]{};
+  uint32_t at=0,confirmUntil=0,generation=0;
+};
+static PicoWirelessView picoWireless;
+
+static bool picoWirelessCurrent(){
+  return picoWireless.fitted&&directCoreUsable()&&
+    picoWireless.generation==directPagedWorkerGeneration&&
+    !memcmp(picoWireless.serial,directPagedStatus.serial,17);
+}
+
+static bool picoRadioExchange(bool get,uint8_t op,uint8_t *data,uint16_t size)
+{
+  if(!directCoreUsable()||dspiRequestInFlight)return false;
+  const DspiProtocol::WireRequest request{get,op,0,0x0d00,size};
+  if(!DspiProtocol::pagedRadioAllowed(request,get?nullptr:data))return false;
+  UartFrame frame{};
+  dspiRequestInFlight=true;
+  const auto result=exchangePagedCore(request,frame,get?nullptr:data);
+  dspiRequestInFlight=false;
+  if(result==PagedCoreExchange::Failed){directCoreWireLost();return false;}
+  if(result!=PagedCoreExchange::Answered||frame.status||frame.length!=(get?size:0))return false;
+  if(get)memcpy(data,frame.payload,size);
+  return true;
+}
+
+static void probePicoWireless()
+{
+  picoWireless={};
+  uint8_t presence[8]{};
+  picoWireless.fitted=picoRadioExchange(true,0x14,presence,sizeof(presence))&&presence[0]==0;
+  if(picoWireless.fitted){
+    memcpy(picoWireless.serial,directPagedStatus.serial,17);
+    picoWireless.generation=directPagedWorkerGeneration;
+  }
+}
+
+static bool servicePicoWireless()
+{
+  auto &p=picoWireless;
+  if(uiView!=VIEW_MENU||(menuPage!=PAGE_PICO_WIFI&&menuPage!=PAGE_PICO_BLUETOOTH)||!picoWirelessCurrent()||
+     mediaPlayerPoc.active()||mediaTrackTransitionActive()||
+     (p.at&&int32_t(millis()-p.at)<0))return false;
+  p.at=millis()+300;
+  if(p.confirm&&(menuIndex!=0||int32_t(millis()-p.confirmUntil)>=0))p.confirm=false;
+  uint8_t b[68]{};
+  switch(menuPage==PAGE_PICO_BLUETOOTH?5:p.step++%5){
+    case 0:
+      p.enabledKnown=picoRadioExchange(true,0x26,b,1)&&b[0]<=1;
+      if(p.enabledKnown)p.enabled=b[0]!=0;
+      break;
+    case 1:
+      p.ssidKnown=picoRadioExchange(true,0x20,b,33)&&b[0]<=32;
+      if(p.ssidKnown){for(unsigned i=0;i<b[0];++i)p.ssid[i]=b[i+1]>=32&&b[i+1]<=126?char(b[i+1]):'?';p.ssid[b[0]]=0;}
+      break;
+    case 2:
+      p.joinKnown=picoRadioExchange(true,0x25,b,40)&&b[0]<=5;
+      if(p.joinKnown){p.joinState=b[0];p.rssi=int8_t(b[4]);}
+      break;
+    case 3:
+      p.ipKnown=picoRadioExchange(true,0x30,b,68)&&(b[1]&2);
+      if(p.ipKnown)memcpy(p.ip,b+4,4);
+      break;
+    case 4:
+      p.countryKnown=picoRadioExchange(true,0x22,b,6)&&b[0]>='A'&&b[0]<='Z'&&b[1]>='A'&&b[1]<='Z';
+      if(p.countryKnown){p.country[0]=b[0];p.country[1]=b[1];}
+      break;
+    default:
+      p.btKnown=picoRadioExchange(true,0x55,b,4);
+      if(p.btKnown)p.bt=b[0];
+      break;
+  }
+  return true;
+}
+
+static const char *requestPicoWifiToggle()
+{
+  auto &p=picoWireless;
+  if(!picoWirelessCurrent()||!p.enabledKnown)return "Pico Wi-Fi unavailable";
+  if(mediaPlayerPoc.active()||mediaPlaybackSuspended||mediaRoute.captured||
+     mediaRouteRestorePending||!networkMediaGuardQuiet()||mediaTrackTransitionActive()){
+    p.confirm=false;return "Stop music first";
+  }
+  if(!p.confirm||int32_t(millis()-p.confirmUntil)>=0){
+    p.confirm=true;p.confirmUntil=millis()+5000;p.previous=p.enabled;
+    return p.enabled?"Press again to turn off":"Press again to turn on";
+  }
+  p.confirm=false;
+  uint8_t actual[1]{},ssid[33]{};
+  if(!picoRadioExchange(true,0x26,actual,1)||actual[0]>1||bool(actual[0])!=p.previous)
+    return "Setting changed - try again";
+  if(!p.previous&&(!picoRadioExchange(true,0x20,ssid,33)||!ssid[0]||ssid[0]>32))
+    return "Set up in Console over USB";
+  uint8_t desired=!p.previous;
+  const bool queued=picoRadioExchange(false,0x26,&desired,1);
+  p.enabledKnown=false;p.step=0;p.at=0;
+  return queued?"Pico Wi-Fi change requested":"Pico Wi-Fi not confirmed";
+}
+
+static bool runDirectCoreWrite(const DspiProtocol::CoreWrite &w, unsigned attempts)
+{
+  if (dspiRequestInFlight || !directCoreUsable()) return false;
+  const auto profile = directPagedProfile;
+  dspiRequestInFlight = true;
+  bool readAgain = false;
+  const bool ok = DspiProtocol::verifyCoreWrite(profile,w,attempts,
+      [](const DspiProtocol::CoreWrite &request) {
+        UartFrame frame{};
+        const auto result=exchangePagedCore(request.request,frame,request.bytes);
+        if (result==PagedCoreExchange::Busy) return false;
+        if (result!=PagedCoreExchange::Answered) {
+          directCoreWireLost();
+          return false;
+        }
+        return !frame.status && frame.length == 0;
+      },
+      [&](const DspiProtocol::WireRequest &r, uint8_t *out) {
+        if (readAgain && directCoreUsable()) delay(35);
+        readAgain = true;
+        return readDirectCoreBytes(r,out);
+      });
+  dspiRequestInFlight = false;
+  if (directCoreUsable()) {
+    // Discard unfinished polling so a pre-write field cannot reappear.
+    directPagedSweep = {};
+    if (ok) {
+      const auto id = w.request.index | w.request.opcode;
+      if (id == 0x0310) {
+        directPagedStatus.source = w.bytes[0];
+        directPagedStatus.sourceName[0] = 0;
+        memset(directPagedStatus.peaks,0,sizeof(directPagedStatus.peaks));
+        directPagedStatus.clipFlags = 0;
+        directPagedStatus.rate = 0;
+      } else if (id == 0x0550) directPagedStatus.masterDb = DspiProtocol::coreVolumeReply(w.bytes);
+      else if (id == 0x0560) directPagedStatus.userDb = DspiProtocol::coreVolumeReply(w.bytes);
+      else if (id == 0x0561) directPagedStatus.userMute = w.bytes[0] != 0;
+      directPagedUiDirty = true;
+    }
+  }
+  return ok;
+}
+
+static bool toggleDirectUserMute()
+{
+  uint8_t muted[1]{};
+  return readDirectCoreValue(0x0561,1,muted) && muted[0]<=1 &&
+      runDirectCoreWrite(DspiProtocol::coreByteWrite(0x0561,!muted[0]),3);
+}
+
 void dspiRecoverAfterTimeout(uint8_t request)
 {
   dspiUartNeedsRecovery = true;
   dspiRecoveryRetryAt = 0;
+  dspiInvalidateDirectIdentity();
   Serial.printf("DSPi UART: uncertain reply req=0x%02X; recovery required\r\n", request);
 }
 
@@ -7842,7 +8461,10 @@ DspiTxnResult dspiTransactionResult(bool isGet, uint8_t request, uint16_t value,
                                     bool affectLinkState, bool allowReplay)
 {
   rxLength = 0;
+  if (!isGet && txLength && !txPayload) return DSPI_TXN_ERROR;
   if (DspiLink::transportOwnsUart()) {
+    if (directPagedWorkerGeneration || DspiLink::transportStatus().pagedIdentityKnown) return DSPI_TXN_BUSY;
+    dspiInvalidateDirectIdentity();
     if (dspiRequestInFlight) return DSPI_TXN_REENTRANT;
     const dspi_request_t native = {isGet,request,value,index,txLength,txPayload};
     if (!DspiLink::hubAllowsLocal(native)) return DSPI_TXN_BUSY;
@@ -7864,6 +8486,15 @@ DspiTxnResult dspiTransactionResult(bool isGet, uint8_t request, uint16_t value,
   }
   if (dspiRequestInFlight) return DSPI_TXN_REENTRANT;
   dspiRequestInFlight = true;
+  if (!dspiIdentifyDirect()) {
+    dspiRequestInFlight = false;
+    if (dspi.connected) {
+      dspi.connected = false;
+      mediaDspiSourcePrimed = false;
+      resetMetersForStateChange("DSPi identification required");
+    }
+    return DSPI_TXN_BUSY;
+  }
   const bool recoveryProbeDue = !dspiRecoveryRetryAt ||
       (int32_t)(millis() - dspiRecoveryRetryAt) >= 0;
   if (dspiUartNeedsRecovery && !dspiSynchronizeLegacyUart()) {
@@ -7879,6 +8510,10 @@ DspiTxnResult dspiTransactionResult(bool isGet, uint8_t request, uint16_t value,
       }
     }
     return DSPI_TXN_BUSY;
+  }
+  if (!directProtocol.admits({isGet, request, value, index, txLength})) {
+    dspiRequestInFlight = false;
+    return DSPI_TXN_BLOCKED;
   }
   DspiTxnResult finalResult = DSPI_TXN_TIMEOUT;
 
@@ -7957,6 +8592,7 @@ DspiTxnResult dspiTransactionResult(bool isGet, uint8_t request, uint16_t value,
   if (affectLinkState) {
     dspiFailureCount++;
     if (dspiFailureCount >= 4 && dspi.connected) {
+      dspiInvalidateDirectIdentity();
       dspi.connected = false;
       mediaDspiSourcePrimed = false;
       resetMetersForStateChange("DSPi link lost");
@@ -7969,10 +8605,45 @@ DspiTxnResult dspiTransactionResult(bool isGet, uint8_t request, uint16_t value,
   return finalResult;
 }
 
+static DspiTxnResult exchangePagedEffect(const DspiProtocol::WireRequest &r,
+                                        const uint8_t *payload,uint8_t *out,uint16_t cap)
+{
+  if(dspiRequestInFlight)return DSPI_TXN_BUSY;
+  if(!directCoreUsable()||!DspiProtocol::pagedEffectAllowed(directPagedProfile.channels,r,payload)||
+     (r.get&&(!out||cap<r.length)))return DSPI_TXN_ERROR;
+  UartFrame reply{};
+  dspiRequestInFlight=true;
+  const auto status=exchangePagedCore(r,reply,payload);
+  dspiRequestInFlight=false;
+  if(status==PagedCoreExchange::Busy||(status==PagedCoreExchange::Answered&&
+     (reply.status==0x01||reply.status==0x04||reply.status==0x17)))return DSPI_TXN_BUSY;
+  if(status!=PagedCoreExchange::Answered){directCoreWireLost();return DSPI_TXN_TIMEOUT;}
+  if(reply.status||reply.length!=(r.get?r.length:0))return DSPI_TXN_ERROR;
+  if(r.get)memcpy(out,reply.payload,r.length);
+  return DSPI_TXN_OK;
+}
+
 DspiTxnResult dspiGetResult(uint8_t request, uint16_t value, uint16_t length,
                            uint8_t *payload, uint16_t capacity, uint16_t &received,
                            bool affectLinkState = true)
 {
+  if(directCoreUsable()){
+    DspiProtocol::WireRequest r{};
+    if(DspiProtocol::pagedEffectRequest(true,request,value,length,r)){
+      received=0;
+      const auto result=exchangePagedEffect(r,nullptr,payload,capacity);
+      if(result==DSPI_TXN_OK)received=length;
+      return result;
+    }
+    if(request==0x73&&length==1&&capacity&&payload){
+      PanelControlMenus::Frame f;f.request=request;f.value=value;f.length=1;
+      const auto result=exchangeDirectPanelAudio(f);
+      received=0;
+      if(result.status==PanelControlMenus::WireStatus::Busy)return DSPI_TXN_BUSY;
+      if(result.status!=PanelControlMenus::WireStatus::Ok||result.size!=1)return DSPI_TXN_ERROR;
+      payload[0]=result.bytes[0];received=1;return DSPI_TXN_OK;
+    }
+  }
   return dspiTransactionResult(true, request, value, 2, nullptr, length,
                                payload, capacity, received, affectLinkState);
 }
@@ -7988,6 +8659,21 @@ bool dspiGet(uint8_t request, uint16_t value, uint16_t length,
 bool dspiSet(uint8_t request, uint16_t value, const uint8_t *payload,
              uint16_t length, bool affectLinkState = true)
 {
+  if(directCoreUsable()){
+    DspiProtocol::WireRequest r{};
+    if(DspiProtocol::pagedEffectRequest(false,request,value,length,r)){
+      if(exchangePagedEffect(r,payload,nullptr,0)!=DSPI_TXN_OK)return false;
+      r.get=true;
+      // Deferred values may take a main-loop pass. Never replay the write.
+      uint8_t observed[4]{};
+      for(unsigned i=0;i<3&&directCoreUsable();++i){
+        if(i)delay(12);
+        if(exchangePagedEffect(r,nullptr,observed,sizeof(observed))==DSPI_TXN_OK&&
+           !memcmp(observed,payload,length))return true;
+      }
+      return false;
+    }
+  }
   uint16_t ignored = 0;
   return dspiTransactionResult(false, request, value, 2, payload, length,
                                nullptr, 0, ignored, affectLinkState) == DSPI_TXN_OK;
@@ -8217,6 +8903,9 @@ bool syncPresetDirectoryCandidate(DspiState &candidate, bool names)
   return true;
 }
 
+static bool effectDeviceReady(){return dspi.connected||directCoreUsable();}
+static uint8_t effectOutputCount(){return directCoreUsable()?directPagedProfile.channels.outputs:dspi.outputChannels;}
+
 bool readSubSynthParam(SubSynthParam p, float &value)
 {
   if (p >= SUB_PARAM_COUNT) return false;
@@ -8253,7 +8942,7 @@ bool probeSubSynth(SubSynthState &state)
 
 bool syncSubSynthDetails(bool outputs)
 {
-  if (!dspi.connected || !dspi.subSynth.supported) return false;
+  if (!effectDeviceReady() || !dspi.subSynth.supported) return false;
   if (outputs) dspi.subSynth.outputsKnown = false;
   SubSynthState next = dspi.subSynth;
   for (uint8_t p = 0; p < SUB_PARAM_COUNT; ++p) {
@@ -8262,7 +8951,7 @@ bool syncSubSynthDetails(bool outputs)
   if (outputs) {
     next.enabledOutputs = 0;
     dspi.subSynth.outputsKnown = false;
-    for (uint8_t out = 0; out < std::min<uint8_t>(dspi.outputChannels, 9); ++out) {
+    for (uint8_t out = 0; out < std::min<uint8_t>(effectOutputCount(), 9); ++out) {
       uint8_t enabled = 0;
       if (!getExactByte(0x73, enabled, out, false) || enabled > 1) return false;
       if (enabled) next.enabledOutputs |= (1u << out);
@@ -8275,7 +8964,7 @@ bool syncSubSynthDetails(bool outputs)
 
 bool writeSubSynthParam(SubSynthParam p, float value)
 {
-  if (!dspi.connected || !dspi.subSynth.supported || p >= SUB_PARAM_COUNT ||
+  if (!effectDeviceReady() || !dspi.subSynth.supported || p >= SUB_PARAM_COUNT ||
       !subSynthSpecs[p].set || !subSynthValid(p, value)) return false;
   const SubSynthSpec &spec = subSynthSpecs[p];
   uint8_t data[4] = {};
@@ -8322,7 +9011,7 @@ bool pollVisibleSubSynthSettings()
   bool changed = false;
   if (menuPage == PAGE_SUB_OUTPUTS) {
     uint16_t enabledMask = 0;
-    for (uint8_t out = 0; out < std::min<uint8_t>(dspi.outputChannels, 9); ++out) {
+    for (uint8_t out = 0; out < std::min<uint8_t>(effectOutputCount(), 9); ++out) {
       uint8_t enabled = 0;
       if (!getExactByte(0x73, enabled, out, false) || enabled > 1) {
         changed = dspi.subSynth.outputsKnown;
@@ -8359,7 +9048,7 @@ bool pollVisibleSubSynthSettings()
 bool readEnabledOutputMask(uint16_t &mask)
 {
   mask = 0;
-  for (uint8_t out = 0; out < std::min<uint8_t>(dspi.outputChannels, 9); ++out) {
+  for (uint8_t out = 0; out < std::min<uint8_t>(effectOutputCount(), 9); ++out) {
     uint8_t enabled = 0;
     if (!getExactByte(0x73, enabled, out, false) || enabled > 1) return false;
     if (enabled) mask |= (1u << out);
@@ -8395,7 +9084,7 @@ bool probeTube(TubeState &state)
 
 bool syncTubeDetails(bool outputs)
 {
-  if (!dspi.connected || !dspi.tube.supported) return false;
+  if (!effectDeviceReady() || !dspi.tube.supported) return false;
   TubeState next = dspi.tube;
   if (!readTubeParam(TUBE_ENABLE, next.enabled) ||
       !readTubeParam(TUBE_MASK, next.mask) ||
@@ -8413,7 +9102,7 @@ bool syncTubeDetails(bool outputs)
 
 bool writeTubeParam(TubeParam p, float value)
 {
-  if (!dspi.connected || !dspi.tube.supported || !tubeBasicWritable(p) ||
+  if (!effectDeviceReady() || !dspi.tube.supported || !tubeBasicWritable(p) ||
       !tubeValid(p, value)) return false;
   uint8_t data[4] = {};
   memcpy(data, &value, 4);
@@ -8442,7 +9131,7 @@ bool probeLimiter(LimiterState &state)
 
 bool readLimiterParam(uint8_t output, LimiterParam p, float &value)
 {
-  if (output >= dspi.outputChannels || output >= 9 || p > LIMITER_LINK) return false;
+  if (output >= effectOutputCount() || output >= 9 || p > LIMITER_LINK) return false;
   uint8_t data[4] = {};
   const uint16_t wValue = (uint16_t(output) << 8) | uint8_t(p);
   if (!getExact(LIMITER_REQUEST, wValue, 4, data, sizeof(data), false)) return false;
@@ -8452,7 +9141,7 @@ bool readLimiterParam(uint8_t output, LimiterParam p, float &value)
 
 int selectedLimiterOutput()
 {
-  return dspi.limiter.outputsKnown && limiterDetailOutput < dspi.outputChannels &&
+  return dspi.limiter.outputsKnown && limiterDetailOutput < effectOutputCount() &&
       limiterDetailOutput < 9 &&
       (dspi.limiter.enabledOutputs & (1u << limiterDetailOutput))
       ? limiterDetailOutput : -1;
@@ -8465,14 +9154,14 @@ float limiterValue(uint8_t output, LimiterParam p)
 
 bool syncLimiterDetails(bool outputs, int selected = -1)
 {
-  if (!dspi.connected || !dspi.limiter.supported) return false;
+  if (!effectDeviceReady() || !dspi.limiter.supported) return false;
   LimiterState next = dspi.limiter;
   if (outputs) {
     dspi.limiter.outputsKnown = false;
     if (!readEnabledOutputMask(next.enabledOutputs)) return false;
     next.outputsKnown = true;
   }
-  if (selected >= 0 && selected < dspi.outputChannels && selected < 9) {
+  if (selected >= 0 && selected < effectOutputCount() && selected < 9) {
     for (uint8_t i = 0; i < 4; ++i) {
       auto p = static_cast<LimiterParam>(i);
       if (!readLimiterParam(selected, p, next.output[selected].value[i])) return false;
@@ -8484,8 +9173,8 @@ bool syncLimiterDetails(bool outputs, int selected = -1)
 
 bool writeLimiterParam(uint8_t output, LimiterParam p, float value)
 {
-  if (!dspi.connected || !dspi.limiter.supported ||
-      output >= dspi.outputChannels || !limiterValid(p, value)) return false;
+  if (!effectDeviceReady() || !dspi.limiter.supported ||
+      output >= effectOutputCount() || !limiterValid(p, value)) return false;
   uint8_t enabled = 0;
   if (!getExactByte(0x73, enabled, output, false) || enabled != 1) return false;
   uint8_t data[4] = {};
@@ -8614,6 +9303,35 @@ bool syncPsybassCandidate(DspiState &candidate)
          candidate.psybassOriginalDb >= -60.0f && candidate.psybassOriginalDb <= 0.0f;
 }
 
+static bool pagedBasicEffectPage(MenuPage page)
+{
+  return page==PAGE_LOUDNESS||page==PAGE_CROSSFEED||
+         page==PAGE_LEVELLER||page==PAGE_PSYBASS;
+}
+
+static bool refreshPagedBasicEffect(MenuPage page)
+{
+  uint8_t enabled=0;
+  const auto toggle=[&](uint8_t req,bool &target){
+    if(!getExactByte(req,enabled,0,false)||enabled>1)return false;
+    target=enabled!=0;return true;
+  };
+  if(page==PAGE_LOUDNESS)return toggle(REQ_GET_LOUDNESS,dspi.loudnessEnabled)&&
+    getExactFloat(REQ_GET_LOUDNESS_REFERENCE,dspi.loudnessReferenceSpl,false)&&
+    getExactFloat(REQ_GET_LOUDNESS_INTENSITY,dspi.loudnessIntensity,false);
+  if(page==PAGE_CROSSFEED)return toggle(REQ_GET_CROSSFEED,dspi.crossfeedEnabled)&&
+    getExactByte(REQ_GET_CROSSFEED_PRESET,dspi.crossfeedPreset,0,false)&&dspi.crossfeedPreset<=3&&
+    getExactFloat(REQ_GET_CROSSFEED_FREQUENCY,dspi.crossfeedFrequencyHz,false)&&
+    getExactFloat(REQ_GET_CROSSFEED_FEED,dspi.crossfeedFeedDb,false);
+  if(page==PAGE_LEVELLER)return toggle(REQ_GET_LEVELLER_ENABLE,dspi.levellerEnabled)&&
+    getExactFloat(REQ_GET_LEVELLER_AMOUNT,dspi.levellerAmount,false)&&
+    getExactByte(REQ_GET_LEVELLER_SPEED,dspi.levellerSpeed,0,false)&&dspi.levellerSpeed<=2&&
+    getExactFloat(REQ_GET_LEVELLER_MAX_GAIN,dspi.levellerMaxGainDb,false)&&
+    getExactFloat(REQ_GET_LEVELLER_GATE,dspi.levellerGateDb,false)&&
+    toggle(REQ_GET_LEVELLER_LOOKAHEAD,dspi.levellerLookahead);
+  return page==PAGE_PSYBASS&&syncPsybassCandidate(dspi)&&dspi.psybassSupported;
+}
+
 bool isSpdifSource(InputSource source)
 {
   return source == SRC_OPTICAL || source == SRC_OPTICAL_2 ||
@@ -8629,6 +9347,7 @@ bool picoInputPinSane(uint8_t pin, uint8_t platform, bool allowUnset)
 
 bool inputSourceAvailable(InputSource source)
 {
+  if (directCoreUsable()) return unsigned(source)<=7 && (directInputMask & (1u<<unsigned(source)));
   switch (source) {
     case SRC_USB:
     case SRC_OPTICAL:
@@ -8650,11 +9369,14 @@ bool inputSourceAvailable(InputSource source)
 
 InputSource nextInputSourceChoice(InputSource current, int direction)
 {
+  if (directCoreUsable())
+    return static_cast<InputSource>(DspiProtocol::coreNextSource(uint8_t(current),direction,directInputMask));
   return static_cast<InputSource>(panelNextInput(static_cast<uint8_t>(current),direction));
 }
 
 String inputSourceDisplayText(InputSource source)
 {
+  if (uint8_t(source)==7) return "Bluetooth";
   switch (source) {
     case SRC_USB: return "USB";
     case SRC_OPTICAL: return "S/PDIF";
@@ -8686,6 +9408,55 @@ void announceRuntimeFeatureChange(uint16_t before,uint16_t after)
   for(unsigned i=0;i<7;++i)if(changed&(1u<<i)){
     showFeatureStateNotification(names[i],(after&(1u<<i))!=0);return;
   }
+}
+
+static void servicePagedEffectIndicators()
+{
+  static uint8_t observed=0,cursor=0;
+  static char serial[17]{};
+  static uint32_t generation=0,next=0;
+  if(!directCoreUsable()){observed=0;serial[0]=0;next=0;pagedEffectIconKnown=0;return;}
+  if(memcmp(serial,directPagedStatus.serial,17)||generation!=directPagedWorkerGeneration){
+    memcpy(serial,directPagedStatus.serial,17);generation=directPagedWorkerGeneration;
+    observed=cursor=0;next=0;pagedEffectIconKnown=0;
+  }
+  const bool bluetooth=uiView==VIEW_BT_NOW_PLAYING;
+  const bool home=uiView==VIEW_HOME||bluetooth;
+  const bool spectrum=uiView==VIEW_VISUALIZER&&visualizerPage==VISUALIZER_SPECTRUM;
+  if((!home&&!spectrum)||mediaPlayerPoc.active()||mediaTrackTransitionActive()||
+     dspiRequestInFlight||(next&&int32_t(millis()-next)<0))return;
+  next=millis()+300;
+  const uint8_t field=cursor++%7;
+  const uint16_t before=runtimeFeatureFlags(dspi);
+  if(field<5){
+    const uint8_t requests[]={REQ_GET_LOUDNESS,REQ_GET_CROSSFEED,REQ_GET_LEVELLER_ENABLE,REQ_GET_PSYBASS,0x11};
+    uint8_t enabled=0;
+    if(!getExactByte(requests[field],enabled,0,false)||enabled>1)return;
+    switch(field){
+      case 0:dspi.loudnessEnabled=enabled;break;
+      case 1:dspi.crossfeedEnabled=enabled;break;
+      case 2:dspi.levellerEnabled=enabled;break;
+      case 3:dspi.psybassCapabilityKnown=dspi.psybassSupported=true;dspi.psybassEnabled=enabled;break;
+      case 4:dspi.subSynth.known=dspi.subSynth.supported=true;dspi.subSynth.value[SUB_ENABLE]=enabled;break;
+    }
+  }else if(field==5){
+    if(!probeTube(dspi.tube)||!dspi.tube.supported)return;
+  }else{
+    const bool wasEngaged=dspi.limiter.engaged;
+    if(probeLimiter(dspi.limiter)&&dspi.limiter.supported){
+      pagedEffectIconKnown|=1u<<6;
+      if(home&&dspi.limiter.engaged!=wasEngaged)redrawCurrentView();
+    }
+    return;
+  }
+  const uint16_t after=runtimeFeatureFlags(dspi);
+  const uint8_t bit=1u<<field;
+  pagedEffectIconKnown|=bit;
+  if(uint8_t(before^after)&uint8_t(bit<<1)){
+    if((observed&bit)&&!bluetooth)announceRuntimeFeatureChange(before,after);
+    else if(home)redrawCurrentView();
+  }
+  observed|=bit;
 }
 
 bool syncCurrentState(bool includePresetNames)
@@ -9233,25 +10004,75 @@ bool spectrumColourChannelForRow(uint8_t row, uint8_t &tap, uint8_t &channel)
   return false;
 }
 
+static bool pagedSpectrumExchange(bool get,uint8_t legacy,uint8_t channel,
+                                  uint8_t *in,const uint8_t *out,uint16_t length)
+{
+  if(!directCoreUsable()||dspiRequestInFlight)return false;
+  uint8_t opcode=0;
+  switch(legacy){
+    case REQ_RTA_GET_CAPS:opcode=0x21;break;
+    case REQ_RTA_GET_CONFIG:case REQ_RTA_SET_CONFIG:opcode=0x20;break;
+    case REQ_RTA_GET_BANDS:opcode=0x23;break;
+    case 0x0d:opcode=0x25;break;
+    default:return false;
+  }
+  const DspiProtocol::WireRequest request{get,opcode,channel,0x0900,length};
+  if(!DspiProtocol::pagedSpectrumAllowed(directPagedProfile.channels,request,out))return false;
+  UartFrame reply{};
+  dspiRequestInFlight=true;
+  const auto result=exchangePagedCore(request,reply,out);
+  dspiRequestInFlight=false;
+  if(result==PagedCoreExchange::Failed){directCoreWireLost();return false;}
+  if(result!=PagedCoreExchange::Answered||reply.status||reply.length!=(get?length:0))return false;
+  if(get)memcpy(in,reply.payload,reply.length);
+  return true;
+}
+
+static bool spectrumGet(uint8_t req,uint8_t ch,uint16_t size,uint8_t *dst,
+                        uint16_t cap,uint16_t &actual,bool legacyNotify)
+{
+  if(!directCoreUsable())return dspiGet(req,ch,size,dst,cap,actual,legacyNotify);
+  actual=0;
+  if(cap<size||!pagedSpectrumExchange(true,req,ch,dst,nullptr,size))return false;
+  actual=size;return true;
+}
+
+static bool spectrumSetConfig(const uint8_t *data,uint16_t length)
+{
+  if(!directCoreUsable())return dspiSet(REQ_RTA_SET_CONFIG,0,data,length,false);
+  return pagedSpectrumExchange(false,REQ_RTA_SET_CONFIG,0,nullptr,data,length);
+}
+
+static bool spectrumReadOutputEnabled(uint8_t output,uint8_t &enabled)
+{
+  if(!directCoreUsable())return getExactByte(REQ_GET_OUTPUT_ENABLE,enabled,output,false);
+  PanelControlMenus::Frame f;f.request=0x73;f.value=output;f.length=1;
+  const auto reply=exchangeDirectPanelAudio(f);
+  if(reply.status!=PanelControlMenus::WireStatus::Ok||reply.size!=1)return false;
+  enabled=reply.bytes[0];return true;
+}
+
 bool refreshSpectrumAvailability()
 {
   spectrumAvailabilityKnown = false;
-  if (!dspi.connected) return false;
+  if (!dspi.connected&&!directCoreUsable()) return false;
   uint8_t caps[SpectrumRta::kCapsBytes] = {};
   uint16_t length = 0;
   uint8_t fftOrder = 0, levelZero = 0;
-  if (!dspiGet(REQ_RTA_GET_CAPS, 0, sizeof(caps), caps,
+  if (!spectrumGet(REQ_RTA_GET_CAPS, 0, sizeof(caps), caps,
                sizeof(caps), length, false) ||
       !SpectrumRta::parseCaps(caps, length, fftOrder, levelZero) ||
       caps[1] > 16 || caps[2] > 16) return false;
 
   uint32_t activeInputs = 0;
-  if (!readStatusU32ForMeter(23, activeInputs) || activeInputs == 0 ||
+  if (directCoreUsable())activeInputs=directPagedStatus.activeInputs;
+  else if(!readStatusU32ForMeter(23,activeInputs))return false;
+  if (activeInputs == 0 ||
       activeInputs > caps[1]) return false;
   uint16_t outputMask = 0;
   for (uint8_t out = 0; out < caps[2]; ++out) {
     uint8_t enabled = 0;
-    if (!getExactByte(REQ_GET_OUTPUT_ENABLE, enabled, out, false) ||
+    if (!spectrumReadOutputEnabled(out,enabled) ||
         enabled > 1) return false;
     if (enabled) outputMask |= static_cast<uint16_t>(1u << out);
   }
@@ -9263,20 +10084,26 @@ bool refreshSpectrumAvailability()
   return true;
 }
 
-bool selectedSpectrumChannelsLive()
+bool selectedSpectrumChannelsLive(bool *known)
 {
+  if(known)*known=false;
   if (spectrumSelection.tap == SpectrumRta::kInputTap) {
     uint32_t activeInputs = 0;
-    return readStatusU32ForMeter(23, activeInputs) &&
-        spectrumSelection.upper < activeInputs &&
+    if(directCoreUsable())activeInputs=directPagedStatus.activeInputs;
+    else if(!readStatusU32ForMeter(23,activeInputs))return false;
+    if(known)*known=activeInputs!=0;
+    return spectrumSelection.upper < activeInputs &&
         spectrumSelection.lower < activeInputs;
   }
   uint8_t enabled = 0;
-  if (!getExactByte(REQ_GET_OUTPUT_ENABLE, enabled,
-                    spectrumSelection.upper, false) || enabled != 1) return false;
-  if (spectrumSelection.lower == spectrumSelection.upper) return true;
-  return getExactByte(REQ_GET_OUTPUT_ENABLE, enabled,
-                      spectrumSelection.lower, false) && enabled == 1;
+  if(!spectrumReadOutputEnabled(spectrumSelection.upper,enabled))return false;
+  if(!enabled||spectrumSelection.lower==spectrumSelection.upper){
+    if(known)*known=true;
+    return enabled==1;
+  }
+  if(!spectrumReadOutputEnabled(spectrumSelection.lower,enabled))return false;
+  if(known)*known=true;
+  return enabled==1;
 }
 
 bool pollUsbMeterStreamActive()
@@ -9456,11 +10283,12 @@ bool setUserMute(bool enabled)
 
 bool refreshLinkToggle(uint8_t request,bool &cached)
 {
-  return DspiLink::freshLocalValue(DspiLink::hubStatus().active,cached,
+  return DspiLink::freshLocalValue(directCoreUsable()||DspiLink::hubStatus().active,cached,
       [request](bool &confirmed){uint8_t value=0;if(!getExactByte(request,value)||value>1)return false;confirmed=value!=0;return true;});
 }
 bool toggleUserMuteCurrent()
 {
+  if (directCoreUsable()) return toggleDirectUserMute();
   return refreshLinkToggle(REQ_GET_USER_MUTE,dspi.muted)&&setUserMute(!dspi.muted);
 }
 
@@ -9483,6 +10311,10 @@ bool setUserMuteVerified(bool enabled, uint8_t attempts = 4)
 
 bool setInputSource(InputSource source, bool userInitiated)
 {
+  if (directCoreUsable()) {
+    return inputSourceAvailable(source) &&
+      runDirectCoreWrite(DspiProtocol::coreByteWrite(0x0310,uint8_t(source)),8);
+  }
   if ((uint8_t)source > SRC_MAX || !inputSourceAvailable(source)) return false;
   // User Volume is not changed here. The boolean is retained only to label
   // a deliberate user source selection in the deferred state-refresh log.
@@ -9553,6 +10385,23 @@ bool restoreDspiMediaRoute()
   if (!mediaRoute.captured) return true;
 
   mediaRouteRestorePending = true;
+  if (mediaRoute.paged) {
+    uint8_t source[1]{};
+    if (directCoreUsable() && readDirectCoreValue(0x0310,1,source) && source[0]<=7) {
+      const bool shouldRestore = DspiProtocol::coreRestoreMediaSource(
+          mediaRoute.pagedSerial,directPagedStatus.serial,source[0],
+          mediaRoute.pagedOwnsSource,mediaRoute.pagedLastSource);
+      if (!shouldRestore || source[0]==uint8_t(mediaRoute.source) ||
+          runDirectCoreWrite(DspiProtocol::coreByteWrite(0x0310,uint8_t(mediaRoute.source)),8)) {
+        mediaRoute = MediaDspiRouteSnapshot{};
+        mediaRouteRestorePending = false;
+        mediaRouteRestoreRetryAt = 0;
+        return true;
+      }
+    }
+    mediaRouteRestoreRetryAt = millis() + 900;
+    return false;
+  }
   bool ok = false;
   for (uint8_t attempt = 0; attempt < 4 && dspi.connected; attempt++) {
     if (attempt) delay(80);
@@ -9638,8 +10487,53 @@ void serviceMediaPresetRefresh()
       (mediaPresetRefreshAttempts < 12 ? 250 : 1000);
 }
 
+static bool activatePagedMediaRoute(uint32_t rate)
+{
+  if (!directCoreUsable() || !mediaRoute.paged ||
+      strcmp(mediaRoute.pagedSerial,directPagedStatus.serial) ||
+      (rate!=44100 && rate!=48000)) return false;
+  uint8_t config[7]{}, source[1]{}, status[16]{};
+  if (!readDirectCoreValue(0x0324,7,config) ||
+      !DspiProtocol::coreMediaPinMatches(config,7,MEDIA_PICO_SPDIF_RX_PIN) ||
+      !readDirectCoreValue(0x0310,1,source) || source[0]>7) return false;
+  // A resume or seek must not claim back the input the user selected in
+  // Console after starting music, even if the periodic poll hasn't seen it.
+  if (mediaRoute.pagedOwnsSource && source[0]!=mediaRoute.pagedLastSource) return false;
+  const auto spdif = DspiProtocol::coreByteWrite(0x0310,uint8_t(MEDIA_DSPI_SPDIF_SOURCE));
+  if (source[0]!=spdif.bytes[0]) {
+    if (!runDirectCoreWrite(spdif,8)) return false;
+  } else if (!mediaDspiSourcePrimed) {
+    if (!runDirectCoreWrite(DspiProtocol::coreByteWrite(0x0310,0),8)) return false;
+    mediaRoute.pagedOwnsSource = true;
+    mediaRoute.pagedLastSource = 0;
+    if (!runDirectCoreWrite(spdif,8)) return false;
+  }
+  mediaRoute.pagedOwnsSource = true;
+  mediaRoute.pagedLastSource = spdif.bytes[0];
+  const uint32_t deadline = millis()+1200;
+  do {
+    if (readDirectCoreValue(0x0320,16,status) && DspiProtocol::coreMediaLocked(status,16,rate)) {
+      mediaDspiSourcePrimed = true;
+      mediaRoute.active = true;
+      mediaRoute.activeRate = rate;
+      if(directPagedStatus.source!=spdif.bytes[0]){
+        directPagedSweep={};
+        directPagedStatus.source=spdif.bytes[0];
+        directPagedStatus.sourceName[0]=0;
+        directPagedUiDirty=true;
+      }
+      directPagedStatus.rate=rate;
+      return true;
+    }
+    if (!directCoreUsable()) return false;
+    delay(25);
+  } while (int32_t(millis()-deadline)<0);
+  return false;
+}
+
 bool activateDspiMediaRoute(uint32_t sampleRate, bool userInitiated)
 {
+  if (mediaRoute.paged) return activatePagedMediaRoute(sampleRate);
   if (!dspi.connected || (sampleRate != 44100 && sampleRate != 48000)) {
     Serial.println("MEDIA ROUTE: DSPi disconnected or rate rejected");
     return false;
@@ -9743,6 +10637,14 @@ bool activateDspiMediaRoute(uint32_t sampleRate, bool userInitiated)
 
 bool prepareDspiMediaRoute(uint32_t sampleRate, bool userInitiated)
 {
+  if (directCoreUsable() && !mediaRoute.captured) {
+    uint8_t source[1]{};
+    if (!readDirectCoreValue(0x0310,1,source) || source[0]>7) return false;
+    mediaRoute.captured = true;
+    mediaRoute.paged = true;
+    mediaRoute.source = (InputSource)source[0];
+    memcpy(mediaRoute.pagedSerial,directPagedStatus.serial,sizeof(mediaRoute.pagedSerial));
+  }
   if (!mediaRoute.captured) {
     if (!dspi.connected) return false;
 
@@ -11192,8 +12094,121 @@ void selectMediaMenuItem()
   }
 }
 
+static const char *editDirectPagedPreset(uint8_t slot,bool save,bool newSlot,const char *name,bool requireActive)
+{
+  using namespace DspiProtocol;
+  if(slot>=10 || (!save&&!name) || (newSlot&&(!save||!name)) ||
+     !directCoreUsable() || mediaPlayerPoc.active() || mediaPlayerPoc.seeking() ||
+     mediaPlaybackSuspended || mediaTrackTransitionActive() || mediaRoute.captured ||
+     mediaRouteRestorePending || !networkMediaGuardQuiet())return "Preset unavailable";
+  const WireRequest rename{false,0x13,slot,0x0200,uint8_t(name?strlen(name)+1:0)};
+  const auto *nameBytes=reinterpret_cast<const uint8_t*>(name);
+  if(name&&!pagedPresetWriteAllowed(rename,nameBytes))return "Invalid preset name";
+  auto writeOnce=[](const WireRequest &r,const uint8_t *data){
+    if(dspiRequestInFlight||!directCoreUsable())return false;
+    UartFrame reply{};
+    dspiRequestInFlight=true;
+    const auto result=exchangePagedCore(r,reply,data);
+    dspiRequestInFlight=false;
+    if(result==PagedCoreExchange::Failed)directCoreWireLost();
+    return result==PagedCoreExchange::Answered&&!reply.status&&!reply.length;
+  };
+  const auto mask=[](const uint8_t *d){return uint16_t(d[0]|uint16_t(d[1])<<8);};
+  uint8_t before[7]{},after[7]{};
+  if(!readDirectCoreValue(0x0215,7,before))return "Directory unavailable";
+  if(bool(mask(before)&(1u<<slot))==newSlot)return "Slot changed - reopen";
+  if(requireActive&&before[4]!=slot)return "Active preset changed - reopen";
+  bool panelSaved=true;
+  PresetSaveEvidence evidence=PresetSaveEvidence::Unconfirmed;
+  if(save){
+    const bool ack=writeOnce({false,0x10,slot,0x0200,0},nullptr);
+    invalidateDirectPresetDirectory();
+    directPagedReload=true;
+    delay(PRESET_SAVE_REFRESH_MS);
+    if(readDirectCoreValue(0x0215,7,after))
+      evidence=pagedPresetSaveEvidence(slot,before[4],mask(before),after[4],mask(after));
+    if(evidence==PresetSaveEvidence::Unconfirmed || (!ack&&evidence!=PresetSaveEvidence::Observed))
+      return ack?"Save accepted - check slot":"Save unconfirmed";
+    directPagedStatus.activePreset=slot;
+    panelSaved=savePresetPanelSettings(slot);
+    if(!name)return panelSaved?(evidence==PresetSaveEvidence::Observed?"Preset updated":"Save accepted"):
+                                 "DSPi accepted; panel error";
+  }
+  const bool renameAck=writeOnce(rename,nameBytes);
+  invalidateDirectPresetDirectory();
+  delay(PRESET_SAVE_REFRESH_MS);
+  uint8_t actual[32]{};
+  if(!dspiRequestInFlight&&directCoreUsable()){
+    dspiRequestInFlight=true;
+    const bool read=readDirectCoreBytes({true,0x13,slot,0x0200,32},actual);
+    dspiRequestInFlight=false;
+    if(read&&renameAck&&!memcmp(actual,nameBytes,rename.length))
+      return panelSaved?(save?"Preset and name updated":"Name updated"):"Preset updated; panel error";
+  }
+  return save?"Preset updated; name unknown":renameAck?"Rename accepted - check name":"Rename unconfirmed";
+}
+
+static bool loadDirectPagedPreset(uint8_t slot,bool announce)
+{
+  if (slot>=10 || mediaPlayerPoc.active() || mediaPlaybackSuspended ||
+      mediaTrackTransitionActive() || mediaRoute.captured || mediaRouteRestorePending ||
+      !networkMediaGuardQuiet()) return false;
+  uint8_t directory[7]{},mute[1]{},master[4]{};
+  if (!readDirectCoreValue(0x0215,7,directory) ||
+      !(uint16_t(directory[0]|uint16_t(directory[1])<<8)&(1u<<slot))) return false;
+  if (directory[4]==slot) return true;
+  if (!readDirectCoreValue(0x0550,4,master) ||
+      !readDirectCoreValue(0x0561,1,mute) || mute[0]>1) return false;
+  float confirmedUser=0;
+  const bool loaded=DspiProtocol::guardedPresetLoad(slot,DspiProtocol::coreVolumeReply(master),mute[0]!=0,
+    [](float db){
+      DspiProtocol::CoreWrite w{};
+      return DspiProtocol::makeCoreVolumeWrite(true,db,w)&&runDirectCoreWrite(w,3);
+    },
+    [](bool on){return runDirectCoreWrite(DspiProtocol::coreByteWrite(0x0561,on),3);},
+    [](uint8_t target){
+      if (!directCoreUsable()||dspiRequestInFlight)return false;
+      UartFrame reply{};
+      dspiRequestInFlight=true;
+      const auto result=exchangePagedCore({false,0x11,target,0x0200,0},reply,nullptr);
+      dspiRequestInFlight=false;
+      return result==PagedCoreExchange::Answered&&!reply.status&&!reply.length;
+    },
+    [](uint8_t target){
+      delay(180);
+      for(unsigned attempt=0;attempt<8&&directCoreUsable();++attempt){
+        uint8_t active[1]{};
+        if(readDirectCoreValue(0x0214,1,active)&&active[0]==target)return true;
+        delay(60);
+      }
+      return false;
+    },
+    [&](){
+      delay(120);
+      uint8_t checked[4]{},active[1]{};
+      if(!readDirectCoreValue(0x0214,1,active)||active[0]!=slot||
+         !readDirectCoreValue(0x0560,4,checked))return false;
+      confirmedUser=DspiProtocol::coreVolumeReply(checked);
+      return confirmedUser>=-60.01f&&confirmedUser<=0;
+    });
+  invalidateDirectPresetDirectory();
+  directPagedReload=true;
+  if (!loaded) {
+    // After uncertain execution, do not restore level or send load again.
+    if(directCoreUsable())runDirectCoreWrite(DspiProtocol::coreByteWrite(0x0561,1),2);
+    return false;
+  }
+  directPagedStatus.activePreset=slot;
+  directPagedStatus.userDb=confirmedUser;
+  applyPresetPanelSettings(slot,true);
+  if (announce) showPresetChangeOverlay(slot);
+  else drawMenu();
+  return true;
+}
+
 bool loadPreset(uint8_t slot, bool announce)
 {
+  if (directCoreUsable()) return loadDirectPagedPreset(slot,announce);
   if (!dspi.connected || slot >= 10 || mediaTrackTransitionActive() ||
       mediaPlayerPoc.seeking()) {
     return false;
@@ -11564,7 +12579,7 @@ bool setLevellerLookahead(bool enabled)
 
 bool psybassWritable()
 {
-  return dspi.psybassCapabilityKnown && dspi.psybassSupported;
+  return directCoreUsable()||(dspi.psybassCapabilityKnown && dspi.psybassSupported);
 }
 
 bool setPsybassEnabled(bool enabled)
@@ -11722,6 +12737,8 @@ bool mediaBrowserItemIsPlaying(uint8_t itemIndex)
 
 String sourceText()
 {
+  if (directCoreUsable()) return directPagedStatus.sourceName[0]
+      ? String(directPagedStatus.sourceName) : inputSourceDisplayText((InputSource)directPagedStatus.source);
   // Music is the ESP32's I2S programme, not a separate DSPi input or Home
   // layer.  Always present the source DSPi is actually listening to.
   return panelSourceLabel((uint8_t)dspi.source,inputSourceDisplayText(dspi.source),true);
@@ -11729,16 +12746,21 @@ String sourceText()
 
 InputSource displayedPhysicalInputSource()
 {
+  if (directCoreUsable()) return (InputSource)directPagedStatus.source;
   return dspi.source;
 }
 
 String sourceMenuText(InputSource source)
 {
+  if (directCoreUsable()) return uint8_t(source)==directPagedStatus.source && directPagedStatus.sourceName[0]
+      ? String(directPagedStatus.sourceName) : panelSourceLabel(uint8_t(source),inputSourceDisplayText(source),false);
   return panelSourceLabel((uint8_t)source,inputSourceDisplayText(source),false);
 }
 
 String presetText()
 {
+  if (directCoreUsable()) return directPagedStatus.activePreset<10
+      ? "P"+String((int)directPagedStatus.activePreset+1) : String("P-");
   // Firmware preset slots are zero-based internally. The control panel is
   // deliberately one-based so the first preset is presented as P1, not P0.
   return "P" + String((int)dspi.activePreset + 1);
@@ -11746,12 +12768,17 @@ String presetText()
 
 float displayedVolumeDb()
 {
+  if(uiView==VIEW_BT_NOW_PLAYING&&bluetoothPhoneVolumeOverlay&&directCoreUsable())
+    return directPagedStatus.userDb;
+  if (directCoreUsable()) return PanelHomeVolume::level(homeVolumeDisplay,uiView==VIEW_HOME||uiView==VIEW_BT_NOW_PLAYING,
+      directPagedStatus.userDb,directPagedStatus.masterDb);
   return PanelHomeVolume::level(homeVolumeDisplay, uiView == VIEW_HOME,
                                 dspi.volumeDb, dspi.masterVolumeDb);
 }
 
 bool displayedVolumeMuted()
 {
+  if (directCoreUsable()) return directPagedStatus.userMute || directPagedStatus.masterDb<=-128.0f;
   return PanelHomeVolume::muted(homeVolumeDisplay, uiView == VIEW_HOME,
                                 dspi.muted, dspi.masterVolumeDb);
 }
@@ -11768,6 +12795,8 @@ String sampleRateText()
 
 String audioMetaText()
 {
+  if (directCoreUsable()) return directPagedStatus.rate
+      ? String("PCM ")+sampleRateTextFor(directPagedStatus.rate) : String("PCM --");
   if (!dspi.connected) return "NO DSPi";
   if (isSpdifSource(dspi.source) && dspi.spdifState != 2) return "PCM NO LOCK";
   if (dspi.source == SRC_ADAT && dspi.adatState != 3) return "PCM NO LOCK";
@@ -11776,6 +12805,7 @@ String audioMetaText()
 
 bool isPresetOccupied(uint8_t slot)
 {
+  if (directCoreUsable()) return directPresetDirectory.occupied(slot);
   return slot < 10 && (dspi.occupiedPresets & (1u << slot));
 }
 
@@ -11791,7 +12821,8 @@ String presetName(uint8_t slot)
 {
   if (!isPresetOccupied(slot)) return "";
 
-  String name = cleanDisplayText(String(dspi.presetNames[slot]), 24);
+  String name = cleanDisplayText(String(directCoreUsable()
+      ? directPresetDirectory.names[slot] : dspi.presetNames[slot]), 24);
   if (name.length() == 0) return "";
 
   String genericLong = "Preset " + String((int)slot + 1);
@@ -11804,6 +12835,8 @@ String presetName(uint8_t slot)
 String presetListLabel(uint8_t slot)
 {
   slot = std::min<uint8_t>(slot, 9);
+  if (directCoreUsable() && !directPresetDirectory.valid)
+    return "P" + String((int)slot + 1) + ". Reading...";
   String name = presetName(slot);
   if (!name.length()) {
     name = isPresetOccupied(slot)
@@ -11859,6 +12892,9 @@ String pageTitle(MenuPage page)
           String("Limiter Out ") + String(limiterDetailOutput + 1) : "Limiter Output";
     case PAGE_BLUETOOTH: return "Remote";
     case PAGE_SYSTEM: return "System";
+    case PAGE_PICO_WIRELESS: return "Pico Wireless";
+    case PAGE_PICO_WIFI: return "Pico Wi-Fi";
+    case PAGE_PICO_BLUETOOTH: return "Pico Bluetooth";
     case PAGE_MEDIA_SETTINGS: return "Music Settings";
     case PAGE_SCREEN_SETTINGS: return "Screen Settings";
     case PAGE_IDLE_SCREEN: return "Idle Screen";
@@ -11985,7 +13021,10 @@ uint8_t menuItemCount(MenuPage page)
         dspi.limiter.outputsKnown ? tubeOutputCount(dspi.limiter.enabledOutputs) : 0);
     case PAGE_LIMITER_OUTPUT: return 4;
     case PAGE_BLUETOOTH: return bleMenuItemCount();
-    case PAGE_SYSTEM: return 7;
+    case PAGE_SYSTEM: return picoWirelessCurrent()?8:7;
+    case PAGE_PICO_WIRELESS: return 3;
+    case PAGE_PICO_BLUETOOTH: return bluetoothNowPlayingAvailable()?4:3;
+    case PAGE_PICO_WIFI: return 7;
     case PAGE_MEDIA_SETTINGS: return 1;
     case PAGE_SCREEN_SETTINGS: return 6;
     case PAGE_IDLE_SCREEN:
@@ -12001,6 +13040,13 @@ uint8_t menuItemCount(MenuPage page)
 
 String menuItemName(MenuPage page, uint8_t index)
 {
+  if(page==PAGE_PICO_WIRELESS)return index==0?"Wi-Fi":index==1?"Bluetooth Audio":"Back";
+  if(page==PAGE_PICO_BLUETOOTH)return index==0?"Audio Receiver":index==1?"Setup":
+      (index==2&&bluetoothNowPlayingAvailable())?"Now Playing":"Back";
+  if(page==PAGE_PICO_WIFI){
+    const char *labels[]={"Wi-Fi","Saved Network","IP Address","Signal","Country","Setup","Back"};
+    return labels[std::min<uint8_t>(index,6)];
+  }
   if (networkOwnsPage(page)) return networkMenuName(page,index);
   if (linkOwnsPage(page)) return linkMenuName(page,index);
   if (panelOwnsPage(page)) return panelMenuName(page,index);
@@ -12072,9 +13118,9 @@ String menuItemName(MenuPage page, uint8_t index)
   if (page == PAGE_SYSTEM) {
     const char *items[] = {
       "Remote", "Volume Limit", "Screen Settings",
-      "Input Names", "Hardware", "WiFi", "Status"
+      "Input Names", "Hardware", "WiFi", "Status", "Pico Wireless"
     };
-    return items[std::min<uint8_t>(index, 6)];
+    return items[std::min<uint8_t>(index, 7)];
   }
   if (page == PAGE_MEDIA_SETTINGS) return "Seek Step";
   if (page == PAGE_SCREEN_SETTINGS) {
@@ -12222,6 +13268,30 @@ String currentEditValue()
 
 String menuItemValue(MenuPage page, uint8_t index)
 {
+  if(page==PAGE_PICO_WIRELESS)return index<2?"Open":"Return";
+  if(page==PAGE_PICO_BLUETOOTH){
+    const auto &p=picoWireless;
+    if(index>=2)return index==2&&bluetoothNowPlayingAvailable()?"Open":"Return";
+    if(index==1)return "USB Console";
+    return !picoWirelessCurrent()?"Unavailable":!p.btKnown?"Reading":!(p.bt&1)?"Off":(p.bt&2)?"Discoverable":"On";
+  }
+  if(page==PAGE_PICO_WIFI){
+    const auto &p=picoWireless;
+    if(index==6)return "Return";
+    if(!picoWirelessCurrent())return "Unavailable";
+    switch(index){
+      case 0:return p.confirm?"Confirm":!p.enabledKnown?"Reading":p.enabled?"On":"Off";
+      case 1:return !p.ssidKnown?"Reading":p.ssid[0]?p.ssid:"Not set";
+      case 2:return p.ipKnown?String(p.ip[0])+"."+String(p.ip[1])+"."+String(p.ip[2])+"."+String(p.ip[3]):String("--");
+      case 3:{
+        static const char *states[]={"Off","Starting","Joining","Connected","Retrying","Join failed"};
+        if(!p.joinKnown)return "Reading";
+        return p.joinState==3&&p.rssi<0?String(int(p.rssi))+" dBm":String(states[p.joinState]);
+      }
+      case 4:return p.countryKnown?String(p.country):String("--");
+      default:return "USB Console";
+    }
+  }
   if (networkOwnsPage(page)) return networkMenuValue(page,index);
   if (linkOwnsPage(page)) return linkMenuValue(page,index);
   if (panelOwnsPage(page)) return panelMenuValue(page,index);
@@ -12305,7 +13375,8 @@ String menuItemValue(MenuPage page, uint8_t index)
     if (index == 2) return "Open";
     if (index == 3 || index == 4) return "Open";
     if (index == 5) return "Open";
-    if (index == 6) return dspi.connected ? "Ready" : "Fault";
+    if (index == 6) return effectDeviceReady() ? "Ready" : "Fault";
+    if (index == 7) return "Open";
     return "";
   }
   if (page == PAGE_MEDIA_SETTINGS) {
@@ -12896,6 +13967,7 @@ void drawWifiStatus(const UiRect& slot)
 void drawTopStatus()
 {
   String src = sourceText();
+  const bool paged = directCoreUsable();
   String preset = presetText();
   const int16_t presetWidth = fontTextWidth(FontMedium, preset);
 
@@ -12914,6 +13986,7 @@ void drawTopStatus()
       dspi.limiter.engagedKnown && dspi.limiter.engaged) {
     iconMask |= UI_FEATURE_LIMITER;
   }
+  if (paged) iconMask &= pagedEffectIconKnown;
   const auto header=uiHomeHeader(presetWidth,fontTextWidth(FontMedium,src),retroTheme.enabled,
       iconMask,fontTextWidth(FontMedium,"MM"));
   const uint8_t ICON_SCALE_PERCENT = header.iconScale;
@@ -12923,19 +13996,19 @@ void drawTopStatus()
   drawFontRight(FontMedium, 302, 18, preset, uiMainText());
   drawWifiStatus(header.wifi);
   const uint16_t iconColour = uiVolumeMeterColour();
-  if (dspi.loudnessEnabled) {
+  if (iconMask & UI_FEATURE_LOUDNESS) {
     drawEarIcon(header.icons[0].x,header.icons[0].y,iconColour,ICON_SCALE_PERCENT);
   }
-  if (dspi.crossfeedEnabled) {
+  if (iconMask & UI_FEATURE_CROSSFEED) {
     drawHeadphonesIcon(header.icons[1].x,header.icons[1].y,iconColour,ICON_SCALE_PERCENT);
   }
-  if (dspi.levellerEnabled) {
+  if (iconMask & UI_FEATURE_LEVELLER) {
     drawLevellerIcon(header.icons[2].x,header.icons[2].y,iconColour,ICON_SCALE_PERCENT);
   }
-  if (dspi.psybassSupported && dspi.psybassEnabled) {
+  if (iconMask & UI_FEATURE_PSY_BASS) {
     drawPsybassIcon(header.icons[3].x,header.icons[3].y,iconColour,ICON_SCALE_PERCENT);
   }
-  if (dspi.subSynth.known && dspi.subSynth.supported && dspi.subSynth.value[SUB_ENABLE]) {
+  if (iconMask & UI_FEATURE_SUB_SYNTH) {
     drawSubSynthIcon(header.icons[4].x,header.icons[4].y,iconColour,ICON_SCALE_PERCENT);
   }
   if (iconMask & UI_FEATURE_TUBE) {
@@ -13038,7 +14111,8 @@ void drawVolumeNumber(int16_t y)
 void drawAudioMeta(int16_t y)
 {
   uint16_t colour = uiAccent();
-  if (!dspi.connected) colour = uiFault();
+  if (directCoreUsable()) colour = uiAccent();
+  else if (!dspi.connected) colour = uiFault();
   else if ((isSpdifSource(dspi.source) && dspi.spdifState != 2) ||
            (dspi.source == SRC_ADAT && dspi.adatState != 3)) colour = uiWarning();
   drawFontCentred(FontMedium, y, audioMetaText(), colour);
@@ -13175,6 +14249,11 @@ float analogPeakSampleToDbfs(uint16_t peak)
 
 float combinedOutputPeakDbfs()
 {
+  if(directCoreUsable()){
+    if(displayedVolumeMuted()||!analogPeakSampleValid)return -40.0f;
+    const auto pair=DspiProtocol::coreOutputPair(directPagedProfile,directPagedStatus);
+    return constrain(analogPeakSampleToDbfs(max(pair.left,pair.right)),-40.0f,0.0f);
+  }
   if (!dspi.connected || dspi.muted || !analogPeakSampleValid) return -40.0f;
 
   const uint8_t leftIndex = meterLeftChannelIndex();
@@ -13206,9 +14285,12 @@ void resetAnalogPeakHold(float seedDb)
 
 float analogPeakTargetDb()
 {
-  if (outputClipActive()) return 5.0f;
+  const bool paged=directCoreUsable();
+  if (paged ? (!displayedVolumeMuted()&&analogPeakSampleValid&&
+                DspiProtocol::coreOutputPair(directPagedProfile,directPagedStatus).clipping)
+            : outputClipActive()) return 5.0f;
 
-  if (!dspi.connected || dspi.muted || !analogPeakSampleValid) {
+  if (!(paged||dspi.connected) || (paged?displayedVolumeMuted():dspi.muted) || !analogPeakSampleValid) {
     resetAnalogPeakHold(-20.0f);
     return -20.0f;
   }
@@ -13473,6 +14555,18 @@ void drawLevelBars()
   canvas->setCursor(8, y1 - 1); canvas->print("L");
   canvas->setCursor(8, y2 - 1); canvas->print("R");
 
+  if (directCoreUsable()) {
+    const auto pair = DspiProtocol::coreOutputPair(directPagedProfile,directPagedStatus);
+    const bool muted = displayedVolumeMuted();
+    drawGradientBar(x,y1,muted?0:(int16_t)meterLeftActive,muted?0:(int16_t)meterLeftTrail,fullW,h);
+    drawGradientBar(x,y2,muted?0:(int16_t)meterRightActive,muted?0:(int16_t)meterRightTrail,fullW,h);
+    if (!muted && pair.clipping) {
+      canvas->setCursor(295,216);
+      canvas->setTextColor(uiClip());
+      canvas->print("OVR");
+    }
+    return;
+  }
   drawGradientBar(x, y1, (int16_t)meterLeftActive, (int16_t)meterLeftTrail, fullW, h);
   drawGradientBar(x, y2, (int16_t)meterRightActive, (int16_t)meterRightTrail, fullW, h);
 
@@ -13978,69 +15072,76 @@ void showSpectrumVolumeNotification()
   }
 }
 
+static bool presetOverlayNamePending=false;
+static uint32_t presetOverlayNameRetryAt=0;
+static char presetOverlayDeviceName[33]{};
+
+static bool readPresetOverlayName(uint8_t slot)
+{
+  if(!directCoreUsable()||dspiRequestInFlight||slot>=10)return false;
+  uint8_t name[32]{};
+  dspiRequestInFlight=true;
+  const bool read=readDirectCoreBytes({true,0x13,slot,0x0200,sizeof(name)},name);
+  dspiRequestInFlight=false;
+  if(!read)return false;
+  memcpy(presetOverlayDeviceName,name,sizeof(name));
+  presetOverlayDeviceName[32]=0;
+  return true;
+}
+
 void drawChangeOverlay()
 {
   uiView = VIEW_CHANGE_OVERLAY;
   drawBase();
 
-  if (changeOverlayKind == CHANGE_OVERLAY_PRESET) {
-    String slot = "P" + String((int)changeOverlayPreset + 1);
-    const uint8_t slotScale = 52;
-    int16_t slotWidth = fontTextWidthScaledKerned(FontLarge, slot, slotScale);
-    int16_t slotX = std::max<int16_t>(0, (UI_W - slotWidth) / 2);
-    uint16_t slotGlow = blend565(C_BLACK, uiMainText(), 82);
-    if (!retroTheme.enabled) drawFontTextScaledKerned(FontLarge, slotX + 1, 0, slot, slotGlow, slotScale);
-    drawFontTextScaledKerned(FontLarge, slotX, 0, slot, uiMainText(), slotScale);
-    drawTaperLine(UI_W / 2, 58, 196, 1, uiAccentDark());
+  const bool preset=changeOverlayKind==CHANGE_OVERLAY_PRESET;
+  const String heading=preset ? "P" + String((int)changeOverlayPreset + 1) : String("Input");
+  const uint8_t headingScale = 52;
+  int16_t headingWidth = fontTextWidthScaledKerned(FontLarge, heading, headingScale);
+  int16_t headingX = std::max<int16_t>(0, (UI_W - headingWidth) / 2);
+  uint16_t headingGlow = blend565(C_BLACK, uiMainText(), 82);
+  if (!retroTheme.enabled) drawFontTextScaledKerned(FontLarge, headingX + 1, 0, heading, headingGlow, headingScale);
+  drawFontTextScaledKerned(FontLarge, headingX, 0, heading, uiMainText(), headingScale);
+  drawTaperLine(UI_W / 2, 58, 196, 1, uiAccentDark());
 
-    String name = presetName(changeOverlayPreset);
-    if (!name.length()) name = "Preset " + String((int)changeOverlayPreset + 1);
-    const int16_t maximumWidth = UI_W - 24;
-    int16_t unscaledWidth = fontTextWidthKerned(FontLarge, name);
-    uint8_t scalePercent = unscaledWidth > 0
-      ? (uint8_t)std::min<int16_t>(68, (maximumWidth * 100L) / unscaledWidth)
-      : 68;
+  String name=preset ? cleanDisplayText(String(presetOverlayDeviceName),24)
+                     : sourceMenuText(changeOverlaySource);
+  if(preset&&!name.length()&&!presetOverlayNamePending){
+    name=presetName(changeOverlayPreset);
+    if(!name.length())name="Preset " + String((int)changeOverlayPreset + 1);
+  }
+  const int16_t maximumWidth = UI_W - 24;
+  int16_t unscaledWidth = fontTextWidthKerned(FontLarge, name);
+  uint8_t scalePercent = unscaledWidth > 0
+    ? (uint8_t)std::min<int16_t>(68, (maximumWidth * 100L) / unscaledWidth)
+    : 68;
 
-    if (scalePercent >= 34) {
-      int16_t scaledWidth = fontTextWidthScaledKerned(FontLarge, name, scalePercent);
-      int16_t x = std::max<int16_t>(0, (UI_W - scaledWidth) / 2);
-      uint16_t glow = blend565(C_BLACK, uiMainText(), 74);
-      if (!retroTheme.enabled) {
-        drawFontTextScaledKerned(FontLarge, x + 1, 82, name, glow, scalePercent);
-        drawFontTextScaledKerned(FontLarge, x, 83, name, glow, scalePercent);
-      }
-      drawFontTextScaledKerned(FontLarge, x, 82, name, uiMainText(), scalePercent);
-    } else if (fontTextWidth(FontMedium, name) <= maximumWidth) {
-      drawFontCentredGlowColour(FontMedium, 105, name, uiMainText());
-    } else {
-      drawFontCentredGlowColour(FontSmall, 114, name, uiMainText());
-    }
-  } else {
-    drawFontCentredGlowColour(FontSmall, 24, "Input", uiAccent());
-    String source = sourceMenuText(changeOverlaySource);
-    // Keep every input announcement in FontLarge. Previously S/PDIF 2/3/4
-    // crossed a width threshold and abruptly fell back to the much smaller
-    // FontMedium. Scale the same large glyphs only as much as required.
-    const int16_t maximumWidth = UI_W - 20;
-    source = ellipsizeFontText(FontLarge,source,(maximumWidth*100L)/UI_SOURCE_MIN_SCALE);
-    const int16_t sourceWidth = fontTextWidthKerned(FontLarge, source);
-    const uint8_t sourceScale = uiSourceAnnouncementScale(sourceWidth,maximumWidth);
-    const int16_t scaledWidth =
-        fontTextWidthScaledKerned(FontLarge, source, sourceScale);
-    const int16_t sourceX = std::max<int16_t>(0,
-        (UI_W - scaledWidth) / 2);
-    const int16_t sourceY = sourceScale == 100 ? 91 : 99;
-    const uint16_t sourceGlow = blend565(C_BLACK, uiMainText(), 82);
+  if (scalePercent >= 34) {
+    int16_t scaledWidth = fontTextWidthScaledKerned(FontLarge, name, scalePercent);
+    int16_t x = std::max<int16_t>(0, (UI_W - scaledWidth) / 2);
+    uint16_t glow = blend565(C_BLACK, uiMainText(), 74);
     if (!retroTheme.enabled) {
-    drawFontTextScaledKerned(FontLarge, sourceX + 1, sourceY, source,
-                             sourceGlow, sourceScale);
-    drawFontTextScaledKerned(FontLarge, sourceX, sourceY + 1, source,
-                             sourceGlow, sourceScale);
+      drawFontTextScaledKerned(FontLarge, x + 1, 82, name, glow, scalePercent);
+      drawFontTextScaledKerned(FontLarge, x, 83, name, glow, scalePercent);
     }
-    drawFontTextScaledKerned(FontLarge, sourceX, sourceY, source,
-                             uiMainText(), sourceScale);
+    drawFontTextScaledKerned(FontLarge, x, 82, name, uiMainText(), scalePercent);
+  } else if (fontTextWidth(FontMedium, name) <= maximumWidth) {
+    drawFontCentredGlowColour(FontMedium, 105, name, uiMainText());
+  } else {
+    drawFontCentredGlowColour(FontSmall, 114,
+                             ellipsizeFontText(FontSmall,name,maximumWidth),uiMainText());
   }
   flushCanvasLocked();
+}
+
+void servicePresetOverlayName()
+{
+  if(uiView!=VIEW_CHANGE_OVERLAY||changeOverlayKind!=CHANGE_OVERLAY_PRESET||
+     !presetOverlayNamePending||int32_t(millis()-presetOverlayNameRetryAt)<0)return;
+  presetOverlayNameRetryAt=millis()+125;
+  if(!readPresetOverlayName(changeOverlayPreset))return;
+  presetOverlayNamePending=false;
+  drawChangeOverlay();
 }
 
 void showPresetChangeOverlay(uint8_t slot)
@@ -14055,6 +15156,9 @@ void showPresetChangeOverlay(uint8_t slot)
   queuedSourceOverlay = false;
   changeOverlayKind = CHANGE_OVERLAY_PRESET;
   changeOverlayPreset = slot;
+  presetOverlayDeviceName[0]=0;
+  presetOverlayNamePending=directCoreUsable()&&!readPresetOverlayName(slot);
+  presetOverlayNameRetryAt=millis()+125;
   changeOverlayUntil = millis() + CHANGE_OVERLAY_MS;
   drawChangeOverlay();
 }
@@ -14130,6 +15234,8 @@ void drawPresetSaveConfirmation()
 void beginPresetSaveConfirmation(uint8_t destinationSlot)
 {
   presetSaveDestination = std::min<uint8_t>(destinationSlot, 9);
+  presetHoldSerial[0]=0;
+  if(directCoreUsable())memcpy(presetHoldSerial,directPagedStatus.serial,sizeof(presetHoldSerial));
   presetSaveConfirmYes = false;
   fadeUiOut();
   drawPresetSaveConfirmation();
@@ -14139,6 +15245,11 @@ void beginPresetSaveConfirmation(uint8_t destinationSlot)
 void beginHighlightedPresetSave()
 {
   if (menuIndex >= 10) return; // Preset Tools and Back are not native slots.
+  if(directCoreUsable()&&!directPresetDirectory.occupied(menuIndex)){
+    showToast(directPresetDirectory.valid?"Use Save As New":"Wait for preset list");
+    drawMenu();
+    return;
+  }
   const bool mediaSessionPresent = mediaPlayerPoc.active() ||
       mediaPlaybackSuspended || mediaCurrentPath[0] ||
       mediaTrackTransitionActive() || !networkMediaGuardQuiet();
@@ -14294,7 +15405,8 @@ void enterVisualizer()
 
 void toggleVisualizer()
 {
-  // The dedicated VU action cycles Home -> Spectrum -> Analog -> Home.
+  // The dedicated VU action also offers the current Bluetooth source view.
+  if(uiView==VIEW_BT_NOW_PLAYING){drawHome();return;}
   if (uiView != VIEW_VISUALIZER) {
     enterVisualizer();
     return;
@@ -14307,6 +15419,8 @@ void toggleVisualizer()
     analogNeedleDb = analogPeakHeldDb;
     analogNeedleUpdatedAt = millis();
     drawVisualizer();
+  } else if(bluetoothNowPlayingAvailable()){
+    enterBluetoothNowPlaying();
   } else {
     drawHome();
   }
@@ -14801,6 +15915,7 @@ void dismissMediaVolumeOverlay(bool redraw)
 {
   if (!mediaVolumeOverlayVisible) return;
   mediaVolumeOverlayVisible = false;
+  bluetoothPhoneVolumeOverlay = false;
   mediaVolumeOverlayUntil = 0;
   if (redraw) redrawCurrentView();
 }
@@ -14957,6 +16072,7 @@ void drawPresetList()
 bool isSystemSettingsListPage(MenuPage page)
 {
   return networkOwnsPage(page) || linkOwnsPage(page) || panelOwnsPage(page) || page == PAGE_FEATURES || page == PAGE_SYSTEM ||
+         page == PAGE_PICO_WIRELESS || page == PAGE_PICO_WIFI || page == PAGE_PICO_BLUETOOTH ||
          page == PAGE_LOUDNESS || page == PAGE_CROSSFEED ||
          page == PAGE_LEVELLER || page == PAGE_PSYBASS ||
          page == PAGE_BLUETOOTH || page == PAGE_SCREEN_SETTINGS ||
@@ -15132,7 +16248,7 @@ void drawMenu()
     drawMenuOptionCentredGlow(53, menuItemName(menuPage, menuIndex));
 
     if (menuPage == PAGE_SYSTEM && menuIndex == 4) {
-      String summary = dspi.connected ? "DSPi ready" : "Communication fault";
+      String summary = (directCoreUsable()||dspi.connected) ? "DSPi ready" : "Communication fault";
       uint16_t colour = dspi.connected ? uiAccent() : uiFault();
       drawFontCentredGlowColour(FontMedium, 112, summary, colour);
     } else if (menuPage == PAGE_BLUETOOTH &&
@@ -15170,12 +16286,16 @@ void drawStatusScreen()
   drawTaperLine(UI_W / 2, 44, 220, 1, uiAccentDark());
 
   int16_t rowY = 54;
-  if (!dspi.connected) {
+  const bool paged=directCoreUsable();
+  const bool online=paged||dspi.connected;
+  if (!online) {
     drawFontCentredGlowColour(FontMedium, rowY, "Communication fault", uiFault());
     rowY += 31;
   }
   String firmwareLine = "DSPi FW unavailable";
-  if (dspi.connected) {
+  if(paged){
+    firmwareLine=String(directPagedProfile.channels.inputs==8?"RP2350":"RP2040")+"  DSPi V38";
+  }else if (dspi.connected) {
     String pico = dspi.platform == 0 ? "RP2040" : "RP2350";
     String firmware = "DSPi FW " + String((int)dspi.firmwareMajor) + "." +
                       String((dspi.firmwareMinorPatchBcd >> 4) & 0x0F) + "." +
@@ -15186,18 +16306,18 @@ void drawStatusScreen()
     firmwareLine = pico + "  " + firmware;
   }
   drawFontCentredGlowColour(FontMedium, rowY, firmwareLine,
-                            dspi.connected ? uiMainText() : uiDimText());
+                            online ? uiMainText() : uiDimText());
   rowY += 31;
   drawFontCentredGlowColour(FontMedium, rowY,
-                            dspi.connected ? "UART linked at 115200" : "UART offline",
-                            dspi.connected ? uiAccent() : uiFault());
+                            online ? "UART linked" : "UART offline",
+                            online ? uiAccent() : uiFault());
   rowY += 31;
   String remote = bleConnected ? "Remote connected" :
                   (bleProfileValid ? "Remote configured" : "No remote saved");
   drawFontCentredGlowColour(FontMedium, rowY, remote,
                             bleConnected ? uiAccent() : uiDimText());
   rowY += 31;
-  drawFontCentredGlow(FontMedium, rowY, "v1.5.1");
+  drawFontCentredGlow(FontMedium, rowY, "v1.6.0");
   if (mediaPlayerPoc.mounted()) {
     rowY += 31;
     drawFontCentredGlowColour(FontMedium, rowY, "SD card mounted", uiAccent());
@@ -15227,6 +16347,7 @@ void redrawCurrentView()
   else if (uiView == VIEW_STATUS) drawStatusScreen();
   else if (uiView == VIEW_BLE) drawBleScreen();
   else if (uiView == VIEW_MEDIA_NOW_PLAYING) drawMediaNowPlaying();
+  else if (uiView == VIEW_BT_NOW_PLAYING) drawBluetoothNowPlaying();
   else if (uiView == VIEW_VISUALIZER) drawVisualizer();
   else if (uiView == VIEW_FEATURE_CONFIRM) drawFeatureConfirmation();
   else if (uiView == VIEW_PRESET_SAVE_CONFIRM) drawPresetSaveConfirmation();
@@ -15296,23 +16417,28 @@ void enterPage(MenuPage page)
 {
   encoderMenuDetentRemainder = 0;
   fadeUiOut();
+  picoWireless.confirm=false;
+  if(page==PAGE_SYSTEM&&directCoreUsable())probePicoWireless();
+  if(page==PAGE_PICO_WIFI||page==PAGE_PICO_BLUETOOTH){picoWireless.step=0;picoWireless.at=0;}
+  if(directCoreUsable()&&pagedBasicEffectPage(page)&&!refreshPagedBasicEffect(page))
+    showToast("Effect read unavailable");
   if ((page == PAGE_SPECTRUM || page == PAGE_SPECTRUM_COLOURS) &&
       !refreshSpectrumAvailability()) {
     spectrumAvailabilityKnown = false;
     showToast("Spectrum unavailable");
   }
-  if (isSubSynthPage(page) && dspi.connected) {
+  if (isSubSynthPage(page) && effectDeviceReady()) {
     if (!dspi.subSynth.known) probeSubSynth(dspi.subSynth);
     if (dspi.subSynth.supported && !syncSubSynthDetails(page == PAGE_SUB_OUTPUTS)) {
       showToast("Sub Synth read failed");
     }
   }
-  if ((page == PAGE_TUBE || page == PAGE_TUBE_OUTPUTS) && dspi.connected) {
+  if ((page == PAGE_TUBE || page == PAGE_TUBE_OUTPUTS) && effectDeviceReady()) {
     if (!dspi.tube.supported) probeTube(dspi.tube);
     if (dspi.tube.supported && !syncTubeDetails(page == PAGE_TUBE_OUTPUTS))
       showToast("Tube read failed");
   }
-  if ((page == PAGE_LIMITER || page == PAGE_LIMITER_OUTPUT) && dspi.connected) {
+  if ((page == PAGE_LIMITER || page == PAGE_LIMITER_OUTPUT) && effectDeviceReady()) {
     if (!dspi.limiter.supported) probeLimiter(dspi.limiter);
     const int out = page == PAGE_LIMITER_OUTPUT ? selectedLimiterOutput() : -1;
     if (dspi.limiter.supported && !syncLimiterDetails(page == PAGE_LIMITER, out))
@@ -15363,7 +16489,10 @@ void enterPage(MenuPage page)
     return;
   }
   if (page == PAGE_PRESET) {
-    menuIndex = std::min<uint8_t>(dspi.activePreset, 9);
+    if (directCoreUsable()) {
+      invalidateDirectPresetDirectory();
+      menuIndex=directPagedStatus.activePreset<10?directPagedStatus.activePreset:0;
+    } else menuIndex=std::min<uint8_t>(dspi.activePreset,9);
     presetListTopRow = menuIndex > 1 ? menuIndex - 1 : 0;
     presetListTopRow = std::min<uint8_t>(presetListTopRow, menuItemCount(PAGE_PRESET) - 4);
     rememberedMenuIndex[PAGE_PRESET] = menuIndex;
@@ -15393,6 +16522,8 @@ void cancelActiveEdit()
 
 void goBack()
 {
+  if(uiView==VIEW_MENU&&menuPage==PAGE_PICO_WIRELESS){enterPage(PAGE_SYSTEM);return;}
+  if(uiView==VIEW_MENU&&(menuPage==PAGE_PICO_WIFI||menuPage==PAGE_PICO_BLUETOOTH)){enterPage(PAGE_PICO_WIRELESS);return;}
   if (networkBack()) return;
   if (linkBack()) return;
   if (panelBack()) return;
@@ -15471,6 +16602,10 @@ void goBack()
 
 void beginEdit()
 {
+  if(directCoreUsable()&&pagedBasicEffectPage(menuPage)&&!refreshPagedBasicEffect(menuPage)){
+    showToast("Effect read unavailable");drawMenu();return;
+  }
+  if (menuPage == PAGE_INPUT && directCoreUsable()) refreshDirectInputOptions();
   if (menuPage == PAGE_SPECTRUM_COLOURS && !spectrumColourRowCount()) {
     showToast("No live channels"); drawMenu(); return;
   }
@@ -15732,7 +16867,7 @@ void applyEdit()
     const bool mediaSessionPresent = mediaPlayerPoc.active() ||
         mediaPlaybackSuspended || mediaCurrentPath[0] ||
         mediaTrackTransitionActive();
-    if (mediaSessionPresent && selectedSource != dspi.source) {
+    if (mediaSessionPresent && selectedSource != displayedPhysicalInputSource()) {
       stopMediaForInputChange("input menu");
     }
     if (mediaRouteRestorePending && mediaRoute.captured &&
@@ -15740,6 +16875,9 @@ void applyEdit()
       // Applying the saved physical I2S source also means restoring its saved
       // rate and clock mode; source equality alone is not sufficient.
       ok = restoreDspiMediaRoute();
+    } else if (directCoreUsable()) {
+      ok = setInputSource(selectedSource,true);
+      if (ok) discardPendingMediaRouteRestore("input menu");
     } else {
       ok = selectedSource == dspi.source ||
            (dspi.connected && setInputSource(selectedSource, true));
@@ -16006,6 +17144,21 @@ bool handlePresetAuxSelection()
 
 void selectMenuItem()
 {
+  if(menuPage==PAGE_PICO_WIRELESS){
+    enterPage(menuIndex==0?PAGE_PICO_WIFI:menuIndex==1?PAGE_PICO_BLUETOOTH:PAGE_SYSTEM);return;
+  }
+  if(menuPage==PAGE_PICO_BLUETOOTH){
+    if(menuIndex==2&&bluetoothNowPlayingAvailable())enterBluetoothNowPlaying();
+    else if(menuIndex>=2)enterPage(PAGE_PICO_WIRELESS);
+    else{showToast("Configure in Console over USB");drawMenu();}
+    return;
+  }
+  if(menuPage==PAGE_PICO_WIFI){
+    if(menuIndex==6){enterPage(PAGE_PICO_WIRELESS);return;}
+    if(menuIndex==0)showToast(requestPicoWifiToggle());
+    else if(menuIndex==4||menuIndex==5)showToast("Configure in Console over USB");
+    drawMenu();return;
+  }
   if (networkSelect()) return;
   if (linkOwnsPage(menuPage)) { linkSelect(); return; }
   if (panelSelect()) return;
@@ -16051,6 +17204,9 @@ void selectMenuItem()
   if (menuPage == PAGE_SYSTEM && menuIndex == 6) {
     transitionToStatusScreen();
     return;
+  }
+  if(menuPage==PAGE_SYSTEM&&menuIndex==7&&picoWirelessCurrent()){
+    enterPage(PAGE_PICO_WIRELESS);return;
   }
 
   if (menuPage == PAGE_SCREEN_SETTINGS) {
@@ -16131,6 +17287,9 @@ void selectMenuItem()
 
   if (menuPage == PAGE_PRESET) {
     if (handlePresetAuxSelection()) return;
+    if (directCoreUsable() && !directPresetDirectory.valid) {
+      showToast("Reading presets");drawMenu();return;
+    }
     if (!isPresetOccupied(menuIndex)) {
       showToast("Empty preset");
       drawMenu();
@@ -16320,6 +17479,30 @@ void serviceLinkVolume()
 
 void changeVolume(float delta)
 {
+  if (directCoreUsable()) {
+    const bool master = homeVolumeDisplay == PanelHomeVolume::Master;
+    uint8_t bytes[4]{};
+    DspiProtocol::CoreWrite target{};
+    const bool read = isfinite(delta) && delta != 0 &&
+        readDirectCoreValue(master ? 0x0550 : 0x0560,4,bytes);
+    const float current = DspiProtocol::coreVolumeReply(bytes);
+    const float minimum = master ? -128.0f : -60.0f;
+    const float adjusted = DspiLink::relativeVolumeTarget(current,delta,-60.0f,minimum);
+    bool ok = read && current>=minimum && current<=0 &&
+        DspiProtocol::makeCoreVolumeWrite(master,adjusted,target) &&
+        runDirectCoreWrite(target,3);
+    if (ok) {
+      uint8_t muted[1]{};
+      const bool muteKnown=readDirectCoreValue(0x0561,1,muted)&&muted[0]<=1;
+      if(muteKnown&&muted[0]&&!runDirectCoreWrite(DspiProtocol::coreByteWrite(0x0561,0),3))
+        showToast("Volume changed; mute not confirmed");
+      else if(muteKnown&&!muted[0]) directPagedStatus.userMute=false;
+      else if(!muteKnown)noteDirectPagedFeedback(DspiProtocol::FeedbackMute);
+    }
+    if (ok) presentUserVolumeChange();
+    else {showToast("DSPi busy"); redrawCurrentView();}
+    return;
+  }
   if (!dspi.connected) {
     showToast("NO DSPi");
     redrawCurrentView();
@@ -16349,7 +17532,10 @@ void presentUserVolumeChange()
 {
   // The large blackout volume card belongs only to Now Playing.  Home keeps
   // its normal layout and live meters even while local media is audible.
-  if (uiView == VIEW_MEDIA_NOW_PLAYING) showMediaVolumeOverlay();
+  if (uiView == VIEW_MEDIA_NOW_PLAYING || uiView == VIEW_BT_NOW_PLAYING) {
+    bluetoothPhoneVolumeOverlay=false;
+    showMediaVolumeOverlay();
+  }
   else if ((uiView == VIEW_VISUALIZER &&
             visualizerPage == VISUALIZER_SPECTRUM) ||
            (uiView == VIEW_FEATURE_CONFIRM &&
@@ -16380,6 +17566,22 @@ void changePreset(int direction)
 
 void changeInput(int direction)
 {
+  if (directCoreUsable()) {
+    uint8_t current[1]{};
+    if (!readDirectCoreValue(0x0310,1,current) || current[0]>7) {showToast("DSPi busy");return;}
+    refreshDirectInputOptions();
+    if (!directCoreUsable()) {showToast("DSPi busy");return;}
+    const auto target = DspiProtocol::coreNextSource(current[0],direction,directInputMask);
+    if (target==current[0]) showToast("Only one input");
+    else {
+      if (mediaPlayerPoc.active() || mediaPlaybackSuspended || mediaCurrentPath[0] ||
+          mediaTrackTransitionActive()) stopMediaForInputChange("input change");
+      if (!setInputSource((InputSource)target,true)) showToast("DSPi busy");
+      else showToast(inputSourceDisplayText((InputSource)target));
+    }
+    redrawCurrentView();
+    return;
+  }
   if(!DspiLink::freshLocalValue(DspiLink::hubStatus().active,dspi.source,
       [](InputSource &confirmed){uint8_t source=0;if(!getExactByte(REQ_GET_INPUT_SOURCE,source)||source>SRC_MAX)return false;confirmed=(InputSource)source;return true;})){showToast("DSPi busy");return;}
   InputSource baseSource = dspi.source;
@@ -16406,7 +17608,7 @@ void changeInput(int direction)
 
 UiAction contextualizeUiAction(UiAction action)
 {
-  if (uiView == VIEW_MEDIA_NOW_PLAYING) {
+  if (uiView == VIEW_MEDIA_NOW_PLAYING || uiView == VIEW_BT_NOW_PLAYING) {
     if (action == ACT_NAV_UP) return ACT_VOL_UP;
     if (action == ACT_NAV_DOWN) return ACT_VOL_DOWN;
   }
@@ -16572,6 +17774,7 @@ void dispatchUiAction(UiAction action)
     return;
   }
 
+  if (dispatchBluetoothNowPlaying(action)) return;
   if (dispatchDedicatedMediaAction(action)) return;
 
   if (uiView == VIEW_PRESET_SAVE_CONFIRM) {
@@ -16589,13 +17792,18 @@ void dispatchUiAction(UiAction action)
       if (!presetSaveConfirmYes) {
         enterPage(PAGE_PRESET);
       } else {
-        bool accepted = saveCurrentPreset(presetSaveDestination);
+        const bool paged=presetHoldSerial[0]!=0;
+        const char *result=paged?
+          (directCoreUsable()&&!strcmp(presetHoldSerial,directPagedStatus.serial)?
+           editDirectPagedPreset(presetSaveDestination,true,false,nullptr,false):"DSPi changed - reopen"):
+          nullptr;
+        bool accepted = !paged&&saveCurrentPreset(presetSaveDestination);
         menuPage = PAGE_PRESET;
         menuIndex = presetSaveDestination;
         rememberedMenuIndex[PAGE_PRESET] = menuIndex;
         editActive = false;
         uiView = VIEW_MENU;
-        showToast(accepted ? (presetSavePanelSettingsOk
+        showToast(paged ? result : accepted ? (presetSavePanelSettingsOk
                                   ? "Saving..." : "DSPi saved; panel error")
                            : "DSPi error");
         drawMenu();
@@ -16642,7 +17850,7 @@ void dispatchUiAction(UiAction action)
     } else if (action == ACT_MENU_TOGGLE) {
       enterPage(PAGE_MAIN);
     } else if (action == ACT_MUTE) {
-      if (dspi.connected) toggleUserMuteCurrent();
+      if (dspi.connected || directCoreUsable()) toggleUserMuteCurrent();
       drawMediaNowPlaying();
     } else if (action == ACT_VISUALIZER_TOGGLE) {
       toggleVisualizer();
@@ -16685,6 +17893,11 @@ void dispatchUiAction(UiAction action)
 
   switch (action) {
     case ACT_MUTE: {
+      if (directCoreUsable()) {
+        if (!toggleUserMuteCurrent()) showToast("DSPi busy");
+        redrawCurrentView();
+        break;
+      }
       const bool spectrumActive = uiView == VIEW_VISUALIZER &&
           visualizerPage == VISUALIZER_SPECTRUM;
       const bool visualizerActive = uiView == VIEW_VISUALIZER;
@@ -16726,7 +17939,7 @@ void dispatchUiAction(UiAction action)
           (uiView == VIEW_VISUALIZER && visualizerPage == VISUALIZER_SPECTRUM);
       if(!refreshLinkToggle(REQ_GET_LOUDNESS,dspi.loudnessEnabled)){showToast("DSPi busy");break;}
       bool target = !dspi.loudnessEnabled;
-      bool ok = dspi.connected && setLoudness(target);
+      bool ok = effectDeviceReady() && setLoudness(target);
       if (ok && fullScreen) showFeatureStateNotification("Loudness", target);
       else {
         showToast(ok ? (String("Loudness ") + (target ? "On" : "Off"))
@@ -16740,7 +17953,7 @@ void dispatchUiAction(UiAction action)
           (uiView == VIEW_VISUALIZER && visualizerPage == VISUALIZER_SPECTRUM);
       if(!refreshLinkToggle(REQ_GET_CROSSFEED,dspi.crossfeedEnabled)){showToast("DSPi busy");break;}
       bool target = !dspi.crossfeedEnabled;
-      bool ok = dspi.connected && setCrossfeed(target);
+      bool ok = effectDeviceReady() && setCrossfeed(target);
       if (ok && fullScreen) showFeatureStateNotification("Crossfeed", target);
       else {
         showToast(ok ? (String("Crossfeed ") + (target ? "On" : "Off"))
@@ -16754,7 +17967,7 @@ void dispatchUiAction(UiAction action)
           (uiView == VIEW_VISUALIZER && visualizerPage == VISUALIZER_SPECTRUM);
       if(!refreshLinkToggle(REQ_GET_LEVELLER_ENABLE,dspi.levellerEnabled)){showToast("DSPi busy");break;}
       bool target = !dspi.levellerEnabled;
-      bool ok = dspi.connected && setLeveller(target);
+      bool ok = effectDeviceReady() && setLeveller(target);
       if (ok && fullScreen) showFeatureStateNotification("Leveller", target);
       else {
         showToast(ok ? (String("Leveller ") + (target ? "On" : "Off"))
@@ -16767,7 +17980,8 @@ void dispatchUiAction(UiAction action)
       const bool fullScreen = uiView == VIEW_HOME ||
           (uiView == VIEW_VISUALIZER && visualizerPage == VISUALIZER_SPECTRUM);
       float current = 0;
-      const bool ready = dspi.connected && dspi.subSynth.known && dspi.subSynth.supported &&
+      if(directCoreUsable()&&!dspi.subSynth.known)probeSubSynth(dspi.subSynth);
+      const bool ready = effectDeviceReady() && dspi.subSynth.known && dspi.subSynth.supported &&
                          readSubSynthParam(SUB_ENABLE, current);
       const bool target = current == 0;
       const bool ok = ready && writeSubSynthParam(SUB_ENABLE, target ? 1 : 0);
@@ -16783,7 +17997,8 @@ void dispatchUiAction(UiAction action)
       const bool fullScreen = uiView == VIEW_HOME ||
           (uiView == VIEW_VISUALIZER && visualizerPage == VISUALIZER_SPECTRUM);
       float current = 0;
-      const bool ready = dspi.connected && dspi.tube.known &&
+      if(directCoreUsable()&&!dspi.tube.known)probeTube(dspi.tube);
+      const bool ready = effectDeviceReady() && dspi.tube.known &&
           dspi.tube.supported && readTubeParam(TUBE_ENABLE, current);
       const bool target = current == 0;
       const bool ok = ready && writeTubeParam(TUBE_ENABLE, target ? 1 : 0);
@@ -16800,7 +18015,7 @@ void dispatchUiAction(UiAction action)
           (uiView == VIEW_VISUALIZER && visualizerPage == VISUALIZER_SPECTRUM);
       if(!refreshLinkToggle(REQ_GET_PSYBASS,dspi.psybassEnabled)){showToast("DSPi busy");break;}
       bool target = !dspi.psybassEnabled;
-      bool ok = dspi.connected && psybassWritable() && setPsybassEnabled(target);
+      bool ok = effectDeviceReady() && psybassWritable() && setPsybassEnabled(target);
       if (ok && fullScreen) showFeatureStateNotification("Psy Bass", target);
       else {
         String failure = dspi.connected && !psybassWritable() ? "Unavailable" :
@@ -16883,6 +18098,7 @@ void applyEncoderDetents(int16_t detents)
   }
   if (uiView == VIEW_FEATURE_CONFIRM) dismissFeatureConfirmation();
   if (uiView == VIEW_CHANGE_OVERLAY) dismissChangeOverlay();
+  if (rotateBluetoothNowPlaying(detents)) return;
 
   if (uiView == VIEW_PRESET_SAVE_CONFIRM) {
     presetSaveConfirmYes = detents > 0;
@@ -16983,6 +18199,7 @@ void pollEncoder()
     buttonWakeConsumed = false;
   } else if (!buttonLongSent && !buttonVisualizerSent) {
     unsigned long heldMs = millis() - buttonPressedAt;
+    if (pressBluetoothNowPlaying()) return;
     if (uiView == VIEW_VISUALIZER) {
       drawHome();
     } else if (uiView == VIEW_HOME && heldMs >= ENCODER_LONG_PRESS_MS) {
@@ -20507,7 +21724,7 @@ void serviceWifiTransfer()
 void printHelp()
 {
   Serial.println();
-  Serial.println("DSPi ESP32 Control Panel v1.5.1");
+  Serial.println("DSPi ESP32 Control Panel v1.6.0");
   Serial.println("Media build: native 44.1/48 kHz + Wi-Fi Music Transfer + verified 30 MHz shared SD path");
   Serial.println("u/d = navigate (volume on home), </> = left/right");
   Serial.println("+/- = User Volume");
@@ -20932,17 +22149,18 @@ bool stereoSpectrumVisible()
 
 void serviceStereoSpectrum()
 {
-  if (!stereoSpectrumVisible() || !dspi.connected) return;
+  const bool paged=directCoreUsable();
+  if (!stereoSpectrumVisible() || (!dspi.connected&&!paged)) return;
+  if(stereoSpectrum.paged!=paged){stereoSpectrum=StereoSpectrumState{};stereoSpectrum.paged=paged;}
   const bool remoteDemand=DspiLink::remoteAnalyserActive(millis());
   if(stereoSpectrum.consoleYielded){
     if(remoteDemand)return;
-    stereoSpectrum=StereoSpectrumState{}; // Re-probe native state, never assume ownership.
+    stereoSpectrum=StereoSpectrumState{};stereoSpectrum.paged=paged;
   }
   if (!stereoSpectrum.probed) {
     uint8_t caps[SpectrumRta::kCapsBytes] = {};
     uint16_t length = 0;
-    const auto probe=dspiTransactionResult(true,REQ_RTA_GET_CAPS,0,2,nullptr,sizeof(caps),caps,sizeof(caps),length,false,true);
-    if(probe!=DSPI_TXN_OK)return; // Not a capability verdict; retry while visible.
+    if(!spectrumGet(REQ_RTA_GET_CAPS,0,sizeof(caps),caps,sizeof(caps),length,false))return;
     stereoSpectrum.probed = true;
     stereoSpectrum.supported = SpectrumRta::parseCaps(caps, length, stereoSpectrum.fftOrder,
                                stereoSpectrum.levelZero);
@@ -20953,9 +22171,11 @@ void serviceStereoSpectrum()
     }
     const uint8_t channelLimit = spectrumSelection.tap == SpectrumRta::kInputTap
         ? caps[1] : caps[2];
-    if (spectrumSelection.upper >= channelLimit ||
-        spectrumSelection.lower >= channelLimit ||
-        !selectedSpectrumChannelsLive()) {
+    bool known=true;
+    const bool sameTopology=spectrumSelection.upper<channelLimit&&spectrumSelection.lower<channelLimit;
+    const bool live=sameTopology&&selectedSpectrumChannelsLive(&known);
+    if(paged&&!known){stereoSpectrum.probed=false;return;}
+    if(!live){
       stereoSpectrum.supported = false;
       stereoSpectrum.channelUnavailable = true;
       Serial.println("SPECTRUM: selected channel unavailable");
@@ -20965,13 +22185,18 @@ void serviceStereoSpectrum()
     SpectrumRta::makeConfig(stereoSpectrum.configWire,
                             stereoSpectrum.fftOrder, spectrumSelection);
     uint8_t current[SpectrumRta::kConfigBytes]={},status[24]={};uint16_t n=0;
-    if(!dspiGet(REQ_RTA_GET_CONFIG,0,sizeof(current),current,sizeof(current),n,false)||n!=sizeof(current)){
+    if(!spectrumGet(REQ_RTA_GET_CONFIG,0,sizeof(current),current,sizeof(current),n,false)||n!=sizeof(current)){
       stereoSpectrum.probed=false;return;
     }
     bool activeElsewhere=remoteDemand;
-    if(!activeElsewhere&&dspiGet(0x0d,0,sizeof(status),status,sizeof(status),n,false)&&n==sizeof(status)){
-      const uint16_t age=status[14]|(uint16_t(status[15])<<8);
-      activeElsewhere=status[1]!=0&&((current[9]&1)||age<5000);
+    if(!activeElsewhere){
+      const bool got=spectrumGet(0x0d,0,sizeof(status),status,sizeof(status),n,false)&&n==sizeof(status);
+      if(paged&&(!got||status[0]!=3)){stereoSpectrum.probed=false;return;}
+      if(got){
+        const uint16_t age=status[14]|(uint16_t(status[15])<<8);
+        activeElsewhere=paged?((current[9]&1)||status[1]!=0):
+                              (status[1]!=0&&((current[9]&1)||age<5000));
+      }
     }
     if(activeElsewhere){
       if(!DspiLink::SpectrumDemand::compatible(current,sizeof(current),spectrumSelection.tap,SpectrumRta::channelMask(spectrumSelection))){
@@ -20979,11 +22204,14 @@ void serviceStereoSpectrum()
         stereoSpectrum.supported=false;drawVisualizer();return;
       }
       memcpy(stereoSpectrum.configWire,current,sizeof(current));stereoSpectrum.consoleShared=true;stereoSpectrum.configured=true;
-    }else stereoSpectrum.configured = dspiSet(REQ_RTA_SET_CONFIG, 0,
-        stereoSpectrum.configWire, sizeof(stereoSpectrum.configWire), false);
+    }else stereoSpectrum.configured=spectrumSetConfig(stereoSpectrum.configWire,sizeof(stereoSpectrum.configWire));
     if (!stereoSpectrum.configured) {
       stereoSpectrum.probed=false; // Busy/timeout must not poison capability cache.
       return;
+    }
+    if(paged&&!stereoSpectrum.consoleShared){
+      stereoSpectrum.lastPollAt=millis();
+      return; // SET was queued; the first readback must wait for the RTA loop.
     }
     Serial.printf("SPECTRUM: tap=%u channels=%u/%u read-on-demand enabled\n",
                   spectrumSelection.tap, spectrumSelection.upper + 1,
@@ -21001,14 +22229,16 @@ void serviceStereoSpectrum()
              sizeof(desiredConfig)) != 0) {
     uint8_t current[SpectrumRta::kConfigBytes] = {};
     uint16_t currentLength = 0;
-    if (!selectedSpectrumChannelsLive()) {
+    bool known=false;
+    if (!selectedSpectrumChannelsLive(&known)) {
+      if(paged&&!known)return;
       stereoSpectrum.supported = false;
       stereoSpectrum.channelUnavailable = true;
       stereoSpectrum.hasFrame[0] = stereoSpectrum.hasFrame[1] = false;
       drawVisualizer();
       return;
     }
-    if (!dspiGet(REQ_RTA_GET_CONFIG, 0, sizeof(current), current,
+    if (!spectrumGet(REQ_RTA_GET_CONFIG, 0, sizeof(current), current,
                  sizeof(current), currentLength, false)) return;
     if (currentLength != sizeof(current) ||
         memcmp(current, stereoSpectrum.configWire, sizeof(current)) != 0) {
@@ -21018,8 +22248,7 @@ void serviceStereoSpectrum()
       drawVisualizer();
       return;
     }
-    if (!dspiSet(REQ_RTA_SET_CONFIG, 0, desiredConfig,
-                 sizeof(desiredConfig), false)) return;
+    if (!spectrumSetConfig(desiredConfig,sizeof(desiredConfig))) return;
     memcpy(stereoSpectrum.configWire, desiredConfig, sizeof(desiredConfig));
     stereoSpectrum.hasFrame[0] = stereoSpectrum.hasFrame[1] = false;
     memset(stereoSpectrum.peakHeight, 0, sizeof(stereoSpectrum.peakHeight));
@@ -21040,7 +22269,9 @@ void serviceStereoSpectrum()
     if (stereoSpectrum.nextChannel == 0) {
       if ((uint32_t)(millis() - stereoSpectrum.lastAvailabilityCheckAt) >= 2000) {
         stereoSpectrum.lastAvailabilityCheckAt = millis();
-        if (!selectedSpectrumChannelsLive()) {
+        bool known=false;
+        if (!selectedSpectrumChannelsLive(&known)) {
+          if(paged&&!known)return;
           stereoSpectrum.supported = false;
           stereoSpectrum.channelUnavailable = true;
           stereoSpectrum.hasFrame[0] = false;
@@ -21052,7 +22283,7 @@ void serviceStereoSpectrum()
       }
       uint8_t current[SpectrumRta::kConfigBytes] = {};
       uint16_t configLength = 0;
-      if (!dspiGet(REQ_RTA_GET_CONFIG, 0, sizeof(current), current,
+      if (!spectrumGet(REQ_RTA_GET_CONFIG, 0, sizeof(current), current,
                    sizeof(current), configLength, false)) return;
       if(remoteDemand||stereoSpectrum.consoleShared){
         if(configLength==sizeof(current)&&DspiLink::SpectrumDemand::compatible(current,sizeof(current),spectrumSelection.tap,SpectrumRta::channelMask(spectrumSelection))){
@@ -21083,7 +22314,7 @@ void serviceStereoSpectrum()
         spectrumSelection.lower ? 0 : slot ^ 1;
     uint8_t payload[SpectrumRta::kBandFrameBytes] = {};
     uint16_t length = 0;
-    if (dspiGet(REQ_RTA_GET_BANDS, channel, sizeof(payload), payload,
+    if (spectrumGet(REQ_RTA_GET_BANDS, channel, sizeof(payload), payload,
                 sizeof(payload), length, false)) {
       SpectrumRta::BandFrame frame;
       if (SpectrumRta::parseBandFrame(payload, length, channel, frame)) {
@@ -21121,7 +22352,7 @@ void serviceStereoSpectrumExit()
         changeOverlayReturnView == VIEW_VISUALIZER));
   if (stereoSpectrumVisible() || spectrumNotification ||
       !stereoSpectrum.probed) return;
-  if (stereoSpectrum.configured && dspi.connected && !stereoSpectrum.consoleShared && !DspiLink::remoteAnalyserActive(millis())) {
+  if (!stereoSpectrum.paged&&stereoSpectrum.configured && dspi.connected && !stereoSpectrum.consoleShared && !DspiLink::remoteAnalyserActive(millis())) {
     uint8_t current[SpectrumRta::kConfigBytes] = {};
     uint16_t length = 0;
     if (dspiGet(REQ_RTA_GET_CONFIG, 0, sizeof(current), current,
@@ -21145,12 +22376,38 @@ void serviceVisibleMeters(bool mediaActive)
     serviceStereoSpectrum();
     return;
   }
-  const uint32_t interval = screenTimeoutViewActive
+  const bool paged=directCoreUsable();
+  const uint32_t interval = paged&&(mediaActive||DspiLink::transportOwnsUart())?110:screenTimeoutViewActive
       ? SCREEN_TIMEOUT_VU_POLL_MS
       : (mediaActive && uiView == VIEW_VISUALIZER ? 120 : METER_POLL_MS);
   if ((uint32_t)(millis() - lastMeterAt) < interval) return;
   lastMeterAt = millis();
 
+  if(paged){
+    static uint32_t lastGood=0;
+    uint8_t bytes[39]{};
+    const uint8_t size=directPagedProfile.meterBytes();
+    if(readDirectCoreValue(0x0910,size,bytes)&&
+       DspiProtocol::mergePagedMeters(directPagedProfile,bytes,size,directPagedStatus)){
+      lastGood=millis();analogPeakSampleValid=true;
+      const auto pair=DspiProtocol::coreOutputPair(directPagedProfile,directPagedStatus);
+      if(!displayedVolumeMuted())
+        updateMeterBallistics(peakToMeterWidth(pair.left,266.0f),peakToMeterWidth(pair.right,266.0f));
+      else updateMeterBallistics(0.0f,0.0f);
+    }else if(lastGood&&uint32_t(millis()-lastGood)<650)return;
+    else{
+      analogPeakSampleValid=false;
+      memset(directPagedStatus.peaks,0,sizeof(directPagedStatus.peaks));directPagedStatus.clipFlags=0;
+      updateMeterBallistics(0.0f,0.0f);
+    }
+    if(uiView==VIEW_VISUALIZER){updateAnalogNeedle();drawVisualizer();}
+    else{
+      canvas->fillRect(0,210,UI_W,22,C_BLACK);
+      drawLevelBars();
+      flushCanvasRegionLocked(0,210,UI_W,22);
+    }
+    return;
+  }
   float leftWidth = 0.0f;
   float rightWidth = 0.0f;
   if (pollMeters()) {
@@ -21243,6 +22500,14 @@ void loop()
     const bool mediaRuntimePollSafe = !mediaPlayerPoc.seeking() &&
         !mediaTrackTransitionActive() && !mediaPlaybackBufferLow() &&
         uiView != VIEW_BLE;
+    if (mediaRuntimePollSafe && mediaRoute.paged && mediaRoute.pagedOwnsSource) {
+      serviceDirectPagedStatus();
+      if (directCoreUsable() &&
+          (strcmp(mediaRoute.pagedSerial,directPagedStatus.serial) ||
+           directPagedStatus.source != uint8_t(MEDIA_DSPI_SPDIF_SOURCE))) {
+        stopMediaForInputChange("external input change");
+      }
+    }
     if (mediaRuntimePollSafe && dspi.connected &&
         (externalRuntimeRefreshRequested ||
          millis() - lastStateSyncAt >= 1200)) {
@@ -21325,6 +22590,26 @@ void loop()
   // Keep BLE search/pair/learn animation cadence independent of the blocking
   // UART state sweep. The overdue sweep runs immediately after leaving BLE.
   bool deferDspiSync = uiView == VIEW_BLE;
+  if (!deferDspiSync) {
+    serviceDirectPagedStatus();
+    servicePresetOverlayName();
+    if(servicePicoWireless())drawMenu();
+    else servicePagedEffectIndicators();
+  }
+  if (uiView==VIEW_MENU && (menuPage==PAGE_PRESET||menuPage==PAGE_PRESET_DESTINATION) &&
+      serviceDirectPresetDirectory()) drawMenu();
+  if (mediaPlaybackSuspended && mediaRoute.paged && mediaRoute.pagedOwnsSource &&
+      directCoreUsable() &&
+      (strcmp(mediaRoute.pagedSerial,directPagedStatus.serial) ||
+       directPagedStatus.source != uint8_t(MEDIA_DSPI_SPDIF_SOURCE))) {
+    stopMediaForInputChange("external input change while paused");
+  }
+  if (directPagedUiDirty &&
+      (uiView == VIEW_HOME || (uiView == VIEW_BT_NOW_PLAYING&&!mediaVolumeOverlayVisible))) {
+    directPagedUiDirty = false;
+    redrawCurrentView();
+  }
+  serviceBluetoothNowPlaying();
 
   if (notificationRefreshAt && (long)(millis() - notificationRefreshAt) >= 0) {
     notificationRefreshAt = 0;
@@ -21342,7 +22627,9 @@ void loop()
     redrawCurrentView();
   }
 
-  if (!dspi.connected) {
+  if(directCoreUsable()){
+    serviceVisibleMeters(false);
+  }else if (!dspi.connected) {
     if (!deferDspiSync && millis() - lastConnectAttemptAt >= 1000) {
       lastConnectAttemptAt = millis();
       if (syncCurrentState(true)) redrawCurrentView();
@@ -21389,3 +22676,4 @@ SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 #include "PanelControlRuntime.inc"
 #include "DspiLinkPanel.inc"
 #include "NetworkPlayerPanel.inc"
+#include "BluetoothNowPlayingPanel.inc"

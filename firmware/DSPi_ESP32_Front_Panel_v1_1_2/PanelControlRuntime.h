@@ -23,6 +23,7 @@ void panelApply();
 void panelInvalidate();
 void panelSourceChanged();
 void panelNotification(const uint8_t *payload,uint16_t bytes);
+void panelPagedControlNotice(const uint8_t *payload,uint16_t bytes);
 void panelPresetChanged(uint8_t slot);
 void panelPresetLoaded(uint8_t slot);
 bool panelSaveRoles(uint8_t slot);
