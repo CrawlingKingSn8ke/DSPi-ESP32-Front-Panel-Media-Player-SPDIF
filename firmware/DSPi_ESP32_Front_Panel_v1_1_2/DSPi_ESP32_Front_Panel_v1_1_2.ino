@@ -118,6 +118,7 @@
 #include "SubSynth.h"
 #include "TubeLimiter.h"
 #include "UiReadability.h"
+#include "AnalogVuMotion.h"
 #include "UiMenuLayout.h"
 #include "RetroPixel.h"
 #include "HomeVolumeDisplay.h"
@@ -6123,9 +6124,9 @@ SpectrumBarColourRecord spectrumPeakColours = {};
 uint16_t spectrumAvailableInputs = 0x0003;
 uint16_t spectrumAvailableOutputs = 0x0003;
 bool spectrumAvailabilityKnown = false;
-float analogNeedleDb = -20.0f;
+AnalogVuMotion::NeedleMotion analogNeedle;
+float analogNeedleTargetDb = -20.0f;
 float analogPeakHeldDb = -20.0f;
-unsigned long analogNeedleUpdatedAt = 0;
 unsigned long analogPeakHoldUntil = 0;
 bool analogPeakSampleValid = false;
 
@@ -6521,7 +6522,7 @@ void clearMeterReadout(const char *reason = nullptr)
                                  meterLeftTrail > 0.01f ||
                                  meterRightTrail > 0.01f ||
                                  analogPeakSampleValid ||
-                                 analogNeedleDb > -19.95f ||
+                                 analogNeedle.db > -19.95f ||
                                  dspi.clipFlags != 0;
 
   memset(dspi.peaks, 0, sizeof(dspi.peaks));
@@ -6532,9 +6533,10 @@ void clearMeterReadout(const char *reason = nullptr)
   meterLeftTrail = 0.0f;
   meterRightTrail = 0.0f;
   outputClipUntil = 0;
-  analogNeedleDb = -20.0f;
+  analogNeedleTargetDb = -20.0f;
+  if (uiView != VIEW_VISUALIZER || visualizerPage != VISUALIZER_ANALOG)
+    analogNeedle.seed(-20.0f,millis());
   analogPeakHeldDb = -20.0f;
-  analogNeedleUpdatedAt = 0;
   analogPeakHoldUntil = 0;
   analogPeakSampleValid = false;
 
@@ -13595,8 +13597,8 @@ void activateScreenTimeoutView(uint8_t pageValue)
   visualizerPage = page;
   if (page == VISUALIZER_ANALOG) {
     resetAnalogPeakHold(analogDisplayVuFromDbfs(selectedAnalogPeakDbfs()));
-    analogNeedleDb = analogPeakHeldDb;
-    analogNeedleUpdatedAt = millis();
+    analogNeedleTargetDb = analogPeakHeldDb;
+    analogNeedle.seed(analogPeakHeldDb,millis());
   } else {
     clearMeterReadout(nullptr);
   }
@@ -13682,7 +13684,6 @@ bool flushCanvasTryLocked(uint32_t timeoutMs)
 bool flushVisualizerFrame()
 {
   // A spectrum redraw never waits behind an SD read during music playback.
-  // Preserve the accepted manual analogue VU rendering path.
   if (screenTimeoutViewActive || visualizerPage == VISUALIZER_SPECTRUM) {
     return flushCanvasTryLocked(SCREEN_TIMEOUT_VU_SPI_TRY_MS);
   }
@@ -14341,34 +14342,7 @@ float analogPeakTargetDb()
   return analogPeakHeldDb;
 }
 
-void updateAnalogNeedle()
-{
-  const unsigned long now = millis();
-  const float targetDb = analogPeakTargetDb();
-
-  if (analogNeedleUpdatedAt == 0) {
-    analogNeedleUpdatedAt = now;
-    analogNeedleDb = targetDb;
-    return;
-  }
-
-  const float dt = constrain((now - analogNeedleUpdatedAt) / 1000.0f,
-                             0.001f, 0.250f);
-  analogNeedleUpdatedAt = now;
-
-  // Fast attack plus a short true-peak hold prevents a one-frame transient
-  // being visually reduced by the mechanical smoothing. Release remains slow.
-  const float attackTauSeconds = 0.018f;
-  const float releaseTauSeconds = 0.320f;
-  const float tau = targetDb >= analogNeedleDb
-                  ? attackTauSeconds : releaseTauSeconds;
-  const float coefficient = 1.0f - expf(-dt / tau);
-
-  analogNeedleDb += (targetDb - analogNeedleDb) * coefficient;
-  analogNeedleDb = constrain(analogNeedleDb, -20.0f, 5.0f);
-}
-
-void analogVuNeedlePointForDb(float db, int16_t &x, int16_t &y)
+static AnalogVuMotion::Tip analogVuNeedlePointForDb(float db)
 {
   const float scaleX = analogScaleXForDb(db);
   const float scaleY = analogUpperArcY(scaleX);
@@ -14383,21 +14357,20 @@ void analogVuNeedlePointForDb(float db, int16_t &x, int16_t &y)
     ny /= length;
   }
 
-  x = (int16_t)lroundf(scaleX + nx * ANALOG_NEEDLE_TIP_OFFSET_PX);
-  y = (int16_t)lroundf(scaleY + ny * ANALOG_NEEDLE_TIP_OFFSET_PX);
+  return {int16_t(lroundf(4*(scaleX + nx * ANALOG_NEEDLE_TIP_OFFSET_PX))),
+          int16_t(lroundf(4*(scaleY + ny * ANALOG_NEEDLE_TIP_OFFSET_PX)))};
 }
 
 void drawAnalogVuLockedFace()
 {
+  static_assert(AnalogVuMotion::kWidth == UI_W && AnalogVuMotion::kHeight == UI_H,
+                "Needle dirty regions must match the canvas");
   static_assert(ANALOG_VU_FACE_WIDTH == UI_W,
                 "Analogue VU bitmap width must match the 320px canvas");
   static_assert(ANALOG_VU_FACE_HEIGHT == UI_H,
                 "Analogue VU bitmap height must match the 240px canvas");
 
-  // The approved RGB565 face is restored in full before every needle frame.
-  // Custom colours come from a persistent pre-tinted PSRAM bitmap, so this is
-  // the same one-copy runtime path as the original cyan face.
-  // ANALOG_VU_FACE_320X240 remains the bit-exact cyan source and fallback.
+  // Full face only on entry or when explicitly restoring the visualizer.
   const uint16_t *face = analogVuFaceForCurrentColour();
   canvas->draw16bitRGBBitmap(
       0,
@@ -14510,49 +14483,96 @@ const uint16_t *analogVuFaceForCurrentColour()
       ? analogVuFaceCache : ANALOG_VU_FACE_320X240;
 }
 
-void applyAnalogVuFaceColour()
+static void drawAnalogVuNeedle(AnalogVuMotion::Tip tip)
 {
-  // Compatibility marker for the locked analogue-render order. Colour is
-  // already present in the cached face selected by drawAnalogVuLockedFace().
-}
-
-void drawAnalogVuNeedle()
-{
+  uint16_t *pixels=canvas->getFramebuffer();
+  if (!pixels) return;
   const uint16_t needle = canvas->color565(2, 13, 31);
   const uint16_t shadow = canvas->color565(12, 56, 96);
+  const AnalogVuMotion::Stroke stroke(tip);
+  for (int y=int(stroke.y);y<=AnalogVuMotion::kPivotY;++y) {
+    const auto row=stroke.row(y);
+    uint16_t *line=pixels+y*UI_W;
+    for(int x=row.left;x<row.right;++x) {
+      const uint8_t shade=row.shadow(x), body=row.body(x);
+      if(shade) line[x]=blend565(line[x],shadow,shade);
+      if(body) line[x]=blend565(line[x],needle,body);
+    }
+  }
+}
+
+static void drawAnalogVuHub()
+{
+  const uint16_t needle = canvas->color565(2, 13, 31);
   const uint16_t hubOuter = canvas->color565(1, 8, 18);
   const uint16_t hubInner = canvas->color565(18, 24, 34);
-
-  static constexpr int16_t pivotX = 160;
-  static constexpr int16_t pivotY = 232;
-
-  int16_t tipX = 21;
-  int16_t tipY = 116;
-  analogVuNeedlePointForDb(analogNeedleDb, tipX, tipY);
-
-  // Subtle offset shadow, followed by a three-pixel dark needle.
-  canvas->drawLine(pivotX + 2, pivotY + 1, tipX + 2, tipY + 1, shadow);
-  canvas->drawLine(pivotX - 1, pivotY, tipX - 1, tipY, needle);
-  canvas->drawLine(pivotX,     pivotY, tipX,     tipY, needle);
-  canvas->drawLine(pivotX + 1, pivotY, tipX + 1, tipY, needle);
-
-  // Bottom-centre mechanical pivot, intentionally clipped by the screen edge.
   canvas->fillRoundRect(145, 215, 30, 32, 15, needle);
-  canvas->fillCircle(pivotX, pivotY, 8, hubOuter);
-  canvas->fillCircle(pivotX, pivotY, 6, hubInner);
-  canvas->drawCircle(pivotX, pivotY, 7, needle);
+  canvas->fillCircle(AnalogVuMotion::kPivotX, AnalogVuMotion::kPivotY, 8, hubOuter);
+  canvas->fillCircle(AnalogVuMotion::kPivotX, AnalogVuMotion::kPivotY, 6, hubInner);
+  canvas->drawCircle(AnalogVuMotion::kPivotX, AnalogVuMotion::kPivotY, 7, needle);
 }
+
+static AnalogVuMotion::Tip analogPresentedTip;
+static float analogPresentedDb = -20.0f;
+static VuColourChoice analogPresentedColour = VU_COLOUR_CYAN;
+static bool analogFacePresented = false;
 
 bool drawAnalogVisualizer()
 {
   uiView = VIEW_VISUALIZER;
-
-  // Restore the complete locked face before drawing the moving needle. This
-  // erases the previous pointer without redrawing any static face element.
+  analogFacePresented=false;
+  if(!mediaSharedSpiTryLock(SCREEN_TIMEOUT_VU_SPI_TRY_MS)) return false;
+  const auto tip=analogVuNeedlePointForDb(analogNeedle.db);
   drawAnalogVuLockedFace();
-  applyAnalogVuFaceColour();
-  drawAnalogVuNeedle();
-  return flushVisualizerFrame();
+  drawAnalogVuNeedle(tip);
+  drawAnalogVuHub();
+  canvas->flush();
+  mediaSharedSpiUnlock();
+  analogPresentedTip=tip;
+  analogPresentedDb=analogNeedle.db;
+  analogPresentedColour=analogVuColourChoice;
+  analogFacePresented=true;
+  return true;
+}
+
+static void serviceAnalogVuAnimation()
+{
+  if(!analogNeedle.advance(millis(),analogNeedleTargetDb)) return;
+  if(!analogFacePresented || analogPresentedColour!=analogVuColourChoice){
+    drawAnalogVisualizer();
+    return;
+  }
+  if(analogPresentedDb==analogNeedle.db) return;
+  using namespace AnalogVuMotion;
+  const Tip tip=analogVuNeedlePointForDb(analogNeedle.db);
+  if(sameTip(analogPresentedTip,tip)){analogPresentedDb=analogNeedle.db;return;}
+  uint16_t *pixels=canvas->getFramebuffer();
+  if(!pixels || !mediaSharedSpiTryLock(0)) return;
+
+  // Both footprints must be restored before moving the needle. Keep track of
+  // what was actually sent so a skipped SPI window never leaves a ghost.
+  const uint16_t *face=analogVuFaceForCurrentColour();
+  Patch patches[2*((kHeight+kBand-1)/kBand)];
+  size_t count=0;
+  forPatches(analogPresentedTip,tip,[&](Patch p){
+    patches[count++]=p;
+    for(int y=p.y;y<p.y+p.h;++y){
+      auto offset=y*UI_W+p.x;
+      memcpy(pixels+offset,face+offset,p.w*sizeof(uint16_t));
+    }
+  });
+  drawAnalogVuNeedle(tip);
+  drawAnalogVuHub();
+  static uint16_t packed[kWidth*kBand];
+  for(size_t i=0;i<count;++i){
+    const Patch &p=patches[i];
+    for(int row=0;row<p.h;++row)
+      memcpy(packed+row*p.w,pixels+(p.y+row)*UI_W+p.x,p.w*sizeof(uint16_t));
+    panel->draw16bitRGBBitmap(p.x,p.y,packed,p.w,p.h);
+  }
+  mediaSharedSpiUnlock();
+  analogPresentedTip=tip;
+  analogPresentedDb=analogNeedle.db;
 }
 
 void drawGradientBar(int16_t x, int16_t y, int16_t activeW, int16_t trailW, int16_t fullW, int16_t h)
@@ -15460,8 +15480,8 @@ void toggleVisualizer()
   if (visualizerPage == VISUALIZER_SPECTRUM) {
     visualizerPage = VISUALIZER_ANALOG;
     resetAnalogPeakHold(analogDisplayVuFromDbfs(selectedAnalogPeakDbfs()));
-    analogNeedleDb = analogPeakHeldDb;
-    analogNeedleUpdatedAt = millis();
+    analogNeedleTargetDb = analogPeakHeldDb;
+    analogNeedle.seed(analogPeakHeldDb,millis());
     drawVisualizer();
   } else if(bluetoothNowPlayingAvailable()){
     enterBluetoothNowPlaying();
@@ -22444,6 +22464,8 @@ void serviceVisibleMeters(bool mediaActive)
     serviceStereoSpectrum();
     return;
   }
+  const bool analogVisible = uiView == VIEW_VISUALIZER && visualizerPage == VISUALIZER_ANALOG;
+  if (analogVisible) serviceAnalogVuAnimation();
   const bool paged=directCoreUsable();
   const uint32_t interval = paged&&(mediaActive||DspiLink::transportOwnsUart())?110:screenTimeoutViewActive
       ? SCREEN_TIMEOUT_VU_POLL_MS
@@ -22468,7 +22490,7 @@ void serviceVisibleMeters(bool mediaActive)
       memset(directPagedStatus.peaks,0,sizeof(directPagedStatus.peaks));directPagedStatus.clipFlags=0;
       updateMeterBallistics(0.0f,0.0f);
     }
-    if(uiView==VIEW_VISUALIZER){updateAnalogNeedle();drawVisualizer();}
+    if(analogVisible) analogNeedleTargetDb=analogPeakTargetDb();
     else{
       canvas->fillRect(0,210,UI_W,22,C_BLACK);
       drawLevelBars();
@@ -22493,7 +22515,6 @@ void serviceVisibleMeters(bool mediaActive)
       }
       updateMeterBallistics(leftWidth, rightWidth);
     }
-    updateAnalogNeedle();
   } else {
     analogPeakSampleValid = false;
     resetAnalogPeakHold(-20.0f);
@@ -22503,11 +22524,10 @@ void serviceVisibleMeters(bool mediaActive)
     } else {
       updateMeterBallistics(0.0f, 0.0f);
     }
-    updateAnalogNeedle();
   }
 
-  if (uiView == VIEW_VISUALIZER) {
-    drawVisualizer();
+  if (analogVisible) {
+    analogNeedleTargetDb=analogPeakTargetDb();
   } else if (mediaActive) {
     // The SD decoder and LCD share SPI. Refresh only the 22-pixel meter strip
     // during Media playback instead of sending a full 320x240 frame at 18 Hz.
