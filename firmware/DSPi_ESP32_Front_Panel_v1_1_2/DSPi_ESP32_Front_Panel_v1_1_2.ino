@@ -5946,6 +5946,7 @@ uint8_t accentPaletteIndex = PALETTE_CYAN;
 uint8_t volumeMeterPaletteIndex = PALETTE_CYAN;
 VuColourChoice analogVuColourChoice = VU_COLOUR_CYAN;
 bool analogVuInput = false; // Keep the existing output tap for upgrades.
+bool homeMeterInput = false;
 // One selected non-cyan face is generated into PSRAM and retained. Reusing
 // this fixed-size cache gives every analogue colour the same per-frame path as
 // the original cyan bitmap instead of transforming 76,800 pixels per needle
@@ -8054,6 +8055,8 @@ static void publishPagedStatusChanges(const DspiProtocol::CoreStatus &previous)
   if(!previous.valid||preset||source||previous.rate!=live.rate||
      previous.userDb!=live.userDb||previous.masterDb!=live.masterDb||
      previous.userMute!=live.userMute||strcmp(previous.sourceName,live.sourceName))directPagedUiDirty=true;
+  if(uiView==VIEW_MENU && menuPage==PAGE_SYSTEM &&
+      (!previous.valid || previous.masterDb!=live.masterDb)) drawMenu();
   if(uiView==VIEW_BT_NOW_PLAYING&&previous.valid&&live.valid&&
      previous.source==7&&live.source==7&&!preset&&previous.userDb!=live.userDb){
     // Phone AVRCP changes DSPi User Volume, even if this panel's knob
@@ -8228,6 +8231,17 @@ static bool readDirectCoreValue(uint16_t id,uint8_t length,uint8_t *out)
   const bool ok = readDirectCoreBytes({true,uint8_t(id),0,uint16_t(id & 0xff00),length},out);
   dspiRequestInFlight = false;
   return ok;
+}
+
+static bool refreshDirectMasterLimit()
+{
+  uint8_t raw[4]{};
+  if(!readDirectCoreValue(0x0550,sizeof(raw),raw)) return false;
+  const float db=DspiProtocol::coreVolumeReply(raw);
+  if(!(db>=-128.0f && db<=0.0f)) return false;
+  directPagedStatus.masterDb=db;
+  directPagedSweep={};
+  return true;
 }
 
 static PanelControlMenus::Reply exchangeDirectSourceName(void *,const PanelControlMenus::Frame &f)
@@ -8411,6 +8425,7 @@ static bool runDirectCoreWrite(const DspiProtocol::CoreWrite &w, unsigned attemp
   const auto profile = directPagedProfile;
   dspiRequestInFlight = true;
   bool readAgain = false;
+  const bool flashMode = (w.request.index|w.request.opcode)==0x0551;
   const bool ok = DspiProtocol::verifyCoreWrite(profile,w,attempts,
       [](const DspiProtocol::CoreWrite &request) {
         UartFrame frame{};
@@ -8423,7 +8438,10 @@ static bool runDirectCoreWrite(const DspiProtocol::CoreWrite &w, unsigned attemp
         return !frame.status && frame.length == 0;
       },
       [&](const DspiProtocol::WireRequest &r, uint8_t *out) {
-        if (readAgain && directCoreUsable()) delay(35);
+        if (directCoreUsable()) {
+          if (flashMode) delay(readAgain?65:250);
+          else if(readAgain) delay(35);
+        }
         readAgain = true;
         return readDirectCoreBytes(r,out);
       });
@@ -8446,6 +8464,24 @@ static bool runDirectCoreWrite(const DspiProtocol::CoreWrite &w, unsigned attemp
     }
   }
   return ok;
+}
+
+static DspiProtocol::MasterLimitResult applyDirectMasterLimit(float db)
+{
+  if (DspiLink::transportOwnsUart() &&
+      !DspiLink::hubAllowsLocal({false,0x52,0,0x0500,0,nullptr}))
+    return DspiProtocol::MasterLimitResult::Unavailable;
+  return DspiProtocol::applyPagedMasterLimit(db,readDirectCoreValue,
+    [](const DspiProtocol::CoreWrite &w){return runDirectCoreWrite(w,4);},
+    [](const DspiProtocol::WireRequest &r){
+      if(!directCoreUsable() || dspiRequestInFlight) return false;
+      UartFrame reply{};
+      dspiRequestInFlight=true;
+      const auto result=exchangePagedCore(r,reply,nullptr);
+      dspiRequestInFlight=false;
+      return result==PagedCoreExchange::Answered && !reply.status && reply.length==0;
+    },
+    [](unsigned attempt){delay(attempt?70:250);});
 }
 
 static bool toggleDirectUserMute()
@@ -13037,7 +13073,7 @@ uint8_t menuItemCount(MenuPage page)
     case PAGE_PICO_BLUETOOTH: return bluetoothNowPlayingAvailable()?4:3;
     case PAGE_PICO_WIFI: return 7;
     case PAGE_MEDIA_SETTINGS: return 1;
-    case PAGE_SCREEN_SETTINGS: return 7;
+    case PAGE_SCREEN_SETTINGS: return 8;
     case PAGE_IDLE_SCREEN:
       return screenTimeoutAction == SCREEN_TIMEOUT_DIM ? 5 : 4;
     case PAGE_SPECTRUM: return 4;
@@ -13141,6 +13177,7 @@ String menuItemName(MenuPage page, uint8_t index)
     if (index == 3) return "Spectrum";
     if (index == 4) return "Theme";
     if (index == 6) return "VU Source";
+    if (index == 7) return "Home Meter Source";
     return "Volume display";
   }
   if (page == PAGE_SPECTRUM) {
@@ -13259,7 +13296,7 @@ String currentEditValue()
   }
   if (menuPage == PAGE_SCREEN_SETTINGS) {
     if (menuIndex == 0) return String(editInt);
-    if (menuIndex == 6) return editInt ? "Inputs" : "Outputs";
+    if (menuIndex == 6 || menuIndex == 7) return editInt ? "Inputs" : "Outputs";
     return screenTimeoutText((uint8_t)editInt);
   }
   if (menuPage == PAGE_IDLE_SCREEN) {
@@ -13384,7 +13421,11 @@ String menuItemValue(MenuPage page, uint8_t index)
     return bleMenuItemValue(index);
   }
   if (page == PAGE_SYSTEM) {
-    if (index == 1) return String(dspi.masterVolumeDb, 1) + " dB";
+    if (index == 1) {
+      if(directCoreUsable()) return String(directPagedStatus.masterDb,1) + " dB";
+      if(!dspi.connected) return "Unavailable";
+      return String(dspi.masterVolumeDb,1) + " dB";
+    }
     if (index == 2) return "Open";
     if (index == 3 || index == 4) return "Open";
     if (index == 5) return "Open";
@@ -13401,6 +13442,7 @@ String menuItemValue(MenuPage page, uint8_t index)
     if (index == 2) return screenTimeoutActionText(screenTimeoutAction);
     if (index == 5) return homeVolumeDisplay == PanelHomeVolume::Master ? "Master" : "User";
     if (index == 6) return analogVuInput ? "Inputs" : "Outputs";
+    if (index == 7) return homeMeterInput ? "Inputs" : "Outputs";
     return "Open";
   }
   if (page == PAGE_IDLE_SCREEN) {
@@ -14606,8 +14648,9 @@ void drawLevelBars()
   canvas->setCursor(8, y2 - 1); canvas->print("R");
 
   if (directCoreUsable()) {
-    const auto pair = DspiProtocol::coreOutputPair(directPagedProfile,directPagedStatus);
-    const bool muted = displayedVolumeMuted();
+    const auto pair = homeMeterInput ? analogVuInputPair() :
+        DspiProtocol::coreOutputPair(directPagedProfile,directPagedStatus);
+    const bool muted = !homeMeterInput && displayedVolumeMuted();
     drawGradientBar(x,y1,muted?0:(int16_t)meterLeftActive,muted?0:(int16_t)meterLeftTrail,fullW,h);
     drawGradientBar(x,y2,muted?0:(int16_t)meterRightActive,muted?0:(int16_t)meterRightTrail,fullW,h);
     if (!muted && pair.clipping) {
@@ -14620,7 +14663,7 @@ void drawLevelBars()
   drawGradientBar(x, y1, (int16_t)meterLeftActive, (int16_t)meterLeftTrail, fullW, h);
   drawGradientBar(x, y2, (int16_t)meterRightActive, (int16_t)meterRightTrail, fullW, h);
 
-  if (outputClipActive()) {
+  if (homeMeterInput ? (analogPeakSampleValid && analogVuInputPair().clipping) : outputClipActive()) {
     canvas->setCursor(295, 216);
     canvas->setTextColor(uiClip());
     canvas->print("OVR");
@@ -15374,25 +15417,40 @@ void drawWifiTransferScreen()
   drawBase();
   drawFontCentredGlow(FontMedium, 1, "WI-FI TRANSFER");
   drawTaperLine(UI_W / 2, 35, 238, 1, uiAccentDark());
-  drawFontCentredGlowColour(FontMedium, 42, "Network", uiAccent());
-  drawFontCentredGlowColour(FontMedium, 66,
+  drawFontCentredGlowColour(FontMedium, 39, "Network", uiAccent());
+  drawFontCentredGlowColour(FontMedium, 62,
                             wifiTransferUiSsid[0]
                               ? wifiTransferUiSsid : "Starting access point",
                             uiMainText());
-  drawFontCentredGlowColour(FontMedium, 90, "Password", uiAccent());
-  drawFontCentredGlowColour(FontMedium, 114,
+  drawFontCentredGlowColour(FontMedium, 85, "Password", uiAccent());
+  drawFontCentredGlowColour(FontMedium, 108,
                             wifiTransferUiPassword[0]
                               ? wifiTransferUiPassword : "Preparing...",
                             uiMainText());
-  String openLine = String("Open: ") +
+  drawFontCentredGlowColour(FontSmall, 134, "Open in browser", uiAccent());
+  const String apLine = String("AP ") +
       (wifiTransferUiIp[0] ? wifiTransferUiIp : "192.168.4.1");
-  drawWifiTransferLine(143,openLine);
-  String status = cleanDisplayText(String(wifiTransferUiStatus), 80);
-  drawWifiTransferLine(174,status);
-  String progress = cleanDisplayText(String(wifiTransferUiProgress), 80);
-  progress = ellipsizeFontText(FontMedium, progress, UI_W - 18);
-  if (progress.length()) {
-    drawFontCentredGlowColour(FontMedium, 205, progress, uiMainText());
+  // Even the longest IPv4 address fits with its short label in FontMedium.
+  drawFontCentredGlowColour(FontMedium, 151, apLine, uiMainText());
+  const String status = cleanDisplayText(String(wifiTransferUiStatus), 80);
+  const String progress = cleanDisplayText(String(wifiTransferUiProgress), 80);
+  if (wifiTransferSnapshot.stationIp[0]) {
+    drawFontCentredGlowColour(FontMedium, 177,
+        String("LAN ") + wifiTransferSnapshot.stationIp, uiMainText());
+    // The network-ready messages repeat the addresses already on screen.
+    const bool extraStatus = status.length() && strncmp(status.c_str(),"LAN ",4)!=0 &&
+        status != "Ready for browser connection";
+    if (extraStatus && progress.length()) {
+      drawFontCentredGlowColour(FontSmall, 204,
+          ellipsizeFontText(FontSmall,status,UI_W-18), uiMainText());
+      drawFontCentredGlowColour(FontSmall, 221,
+          ellipsizeFontText(FontSmall,progress,UI_W-18), uiMainText());
+    } else {
+      drawWifiTransferLine(207,extraStatus ? status : progress);
+    }
+  } else {
+    drawWifiTransferLine(177,status);
+    if (progress.length()) drawWifiTransferLine(207,progress);
   }
 
   // Never wait indefinitely for the shared LCD/SD SPI bus while the transfer
@@ -16195,8 +16253,11 @@ void drawSystemSettingsList()
     const bool wifiValue=menuPage==PAGE_PICO_WIFI&&(row==1||row==2);
     const int16_t valueLimit=wifiValue?std::max<int16_t>(140,UI_W-34-fontTextWidth(listFont,fullLabel)):140;
     const UiListColumns columns = uiListColumns(UI_W, requestedValueWidth,valueLimit);
-    String label = ellipsizeFontText(listFont,fullLabel,columns.labelWidth);
-    drawFontText(listFont, columns.labelX, y + textY, label, networkMenuPlaying(menuPage,row) ? uiAccent() : uiMainText());
+    const FontDef &labelFont=menuPage==PAGE_SCREEN_SETTINGS && row==7 &&
+        fontTextWidth(listFont,fullLabel)>columns.labelWidth ? FontSmall : listFont;
+    String label = ellipsizeFontText(labelFont,fullLabel,columns.labelWidth);
+    drawFontText(labelFont, columns.labelX, y + textY + (&labelFont!=&listFont?5:0),
+        label, networkMenuPlaying(menuPage,row) ? uiAccent() : uiMainText());
     if (value.length()) {
       if(wifiValue&&fontTextWidth(listFont,value)>columns.valueWidth){
         const auto scale=uiSourceAnnouncementScale(fontTextWidthScaledKerned(listFont,value,100),columns.valueWidth);
@@ -16490,7 +16551,10 @@ void enterPage(MenuPage page)
   encoderMenuDetentRemainder = 0;
   fadeUiOut();
   picoWireless.confirm=false;
-  if(page==PAGE_SYSTEM&&directCoreUsable())probePicoWireless();
+  if(page==PAGE_SYSTEM&&directCoreUsable()){
+    refreshDirectMasterLimit();
+    probePicoWireless();
+  }
   if(page==PAGE_PICO_WIFI||page==PAGE_PICO_BLUETOOTH){picoWireless.step=0;picoWireless.at=0;}
   if(directCoreUsable()&&(page==PAGE_INPUT||page==PAGE_INPUT_NAMES)){
     refreshDirectInputOptions();
@@ -16742,12 +16806,19 @@ void beginEdit()
     else if (menuIndex == 4) editFloat = dspi.psybassCharacterPct;
     else editFloat = dspi.psybassOriginalDb;
   } else if (menuPage == PAGE_SYSTEM && menuIndex == 1) {
-    editFloat = dspi.masterVolumeDb;
+    if(directCoreUsable()){
+      if(!refreshDirectMasterLimit()){showToast("Limit read unavailable");drawMenu();return;}
+      editFloat=directPagedStatus.masterDb;
+    } else {
+      if(!dspi.connected){showToast("Limit read unavailable");drawMenu();return;}
+      editFloat=dspi.masterVolumeDb;
+    }
   } else if (menuPage == PAGE_MEDIA_SETTINGS) {
     editInt = mediaSeekStepIndex;
   } else if (menuPage == PAGE_SCREEN_SETTINGS) {
     if (menuIndex == 0) editInt = brightnessPercent;
     else if (menuIndex == 6) editInt = analogVuInput;
+    else if (menuIndex == 7) editInt = homeMeterInput;
     else editInt = screenTimeoutOption;
   } else if (menuPage == PAGE_IDLE_SCREEN) {
     editInt = screenDimPercent;
@@ -16872,7 +16943,7 @@ void adjustEdit(int direction)
       applyBrightness();
     } else if (menuIndex == 1) {
       editInt = wrapEditInt(editInt, direction, 1, 0, 4);
-    } else if (menuIndex == 6) {
+    } else if (menuIndex == 6 || menuIndex == 7) {
       editInt = !editInt;
     }
   } else if (menuPage == PAGE_IDLE_SCREEN) {
@@ -16990,11 +17061,12 @@ void applyEdit()
     else if (menuIndex == 4) ok = setPsybassCharacter(editFloat);
     else ok = setPsybassOriginal(editFloat);
   } else if (menuPage == PAGE_SYSTEM && menuIndex == 1) {
+    const bool pagedLimit=directCoreUsable();
     const bool originalMute = dspi.muted;
     const float originalMaster = dspi.masterVolumeDb;
     const bool mediaSessionPresent = mediaPlayerPoc.active() ||
         mediaPlaybackSuspended || mediaCurrentPath[0] ||
-        mediaTrackTransitionActive();
+        mediaTrackTransitionActive() || !networkMediaGuardQuiet();
     bool limitPersisted = false;
 
     // DSPi persists the independent ceiling in flash. Use the same proven
@@ -17006,13 +17078,21 @@ void applyEdit()
       stopMediaPlayback("volume limit flash guard");
     }
     const bool mediaStopped = !mediaPlayerPoc.active() &&
-        !mediaTrackTransitionActive() && !mediaRouteRestorePending;
+        !mediaTrackTransitionActive() && !mediaRouteRestorePending && networkMediaGuardQuiet();
 
     if (!mediaStopped) {
       ok = false;
       failureText = "Music stop failed";
       Serial.println(
           "VOLUME LIMIT TX: refused; Media stop/route cleanup incomplete");
+    } else if (pagedLimit) {
+      using DspiProtocol::MasterLimitResult;
+      const auto result=applyDirectMasterLimit(editFloat);
+      ok=result==MasterLimitResult::Saved;
+      if(result==MasterLimitResult::Unavailable) failureText="Limit read unavailable";
+      else if(result==MasterLimitResult::MuteUnconfirmed) failureText="Mute not confirmed";
+      else if(result==MasterLimitResult::SaveUnconfirmed) failureText="Limit not confirmed";
+      else if(result==MasterLimitResult::RestoreFailed) failureText="Limit saved - mute error";
     } else {
       const bool muted = setUserMuteVerified(true);
       const bool independent = muted && ensureIndependentMasterVolumeModeVerified();
@@ -17062,6 +17142,10 @@ void applyEdit()
     } else if (menuIndex == 6) {
       analogVuInput=editInt!=0;
       resetAnalogPeakHold(-20.0f);
+    } else if (menuIndex == 7) {
+      homeMeterInput=editInt!=0;
+      meterLeftActive=meterRightActive=meterLeftTrail=meterRightTrail=0.0f;
+      lastMeterAt=0;
     }
     markDeferredPreference(PREF_DIRTY_PANEL_SETTINGS);
     recordUserActivity();
@@ -20733,6 +20817,7 @@ void serviceDeferredPreferences()
          preferences.putUChar("screen_dim", screenDimPercent) == 1 &&
          preferences.putUChar("screen_act", screenTimeoutAction) == 1 &&
          preferences.putUChar("vu_input", analogVuInput?1:0) == 1 &&
+         preferences.putUChar("home_mtr_in", homeMeterInput?1:0) == 1 &&
          preferences.putUChar("media_seek", mediaSeekStepIndex) == 1 &&
          preferences.putUChar("media_set_ver", MEDIA_SETTINGS_VERSION) == 1 &&
          preferences.putBytes("sp_cfg", &spectrumSelection,
@@ -22030,6 +22115,7 @@ void setup()
   preferences.begin("dspi-panel", false);
   loadHomeVolumeDisplayPreference();
   analogVuInput=preferences.getUChar("vu_input",0)==1;
+  homeMeterInput=preferences.getUChar("home_mtr_in",0)==1;
 
   setDefaultSpectrumBarColours();
   if (preferences.getBytesLength("spbar_cfg") == sizeof(spectrumBarColours)) {
@@ -22480,8 +22566,9 @@ void serviceVisibleMeters(bool mediaActive)
     if(readDirectCoreValue(0x0910,size,bytes)&&
        DspiProtocol::mergePagedMeters(directPagedProfile,bytes,size,directPagedStatus)){
       lastGood=millis();analogPeakSampleValid=true;
-      const auto pair=DspiProtocol::coreOutputPair(directPagedProfile,directPagedStatus);
-      if(!displayedVolumeMuted())
+      const auto pair=homeMeterInput ? analogVuInputPair() :
+          DspiProtocol::coreOutputPair(directPagedProfile,directPagedStatus);
+      if(homeMeterInput || !displayedVolumeMuted())
         updateMeterBallistics(peakToMeterWidth(pair.left,266.0f),peakToMeterWidth(pair.right,266.0f));
       else updateMeterBallistics(0.0f,0.0f);
     }else if(lastGood&&uint32_t(millis()-lastGood)<650)return;
@@ -22507,11 +22594,13 @@ void serviceVisibleMeters(bool mediaActive)
       clearMeterReadout(nullptr);
     } else {
       analogPeakSampleValid = true;
-      const uint8_t meterLeft = meterLeftChannelIndex();
-      const uint8_t meterRight = meterRightChannelIndex();
-      if (!dspi.muted) {
-        leftWidth = peakToMeterWidth(dspi.peaks[meterLeft], 266.0f);
-        rightWidth = peakToMeterWidth(dspi.peaks[meterRight], 266.0f);
+      if(homeMeterInput) {
+        const auto pair=analogVuInputPair();
+        leftWidth=peakToMeterWidth(pair.left,266.0f);
+        rightWidth=peakToMeterWidth(pair.right,266.0f);
+      } else if (!dspi.muted) {
+        leftWidth = peakToMeterWidth(dspi.peaks[meterLeftChannelIndex()], 266.0f);
+        rightWidth = peakToMeterWidth(dspi.peaks[meterRightChannelIndex()], 266.0f);
       }
       updateMeterBallistics(leftWidth, rightWidth);
     }

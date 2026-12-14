@@ -59,6 +59,7 @@ struct WifiTransferSnapshot {
   uint32_t syncCount = 0;
   char currentFile[160] = {0};
   char message[128] = {0};
+  char stationIp[16] = {0}; // LAN address, independent of status/upload text.
 };
 
 // Exclusive AP+STA + built-in WebServer service. Construction is passive:

@@ -26,7 +26,7 @@ fixture = r"""
 using String=std::string;
 using std::max;
 using std::min;
-enum { VIEW_HOME,VIEW_VISUALIZER,VIEW_FEATURE_CONFIRM,VIEW_MEDIA_NOW_PLAYING,VIEW_BT_NOW_PLAYING,VIEW_CHANGE_OVERLAY };
+enum { VIEW_HOME,VIEW_VISUALIZER,VIEW_FEATURE_CONFIRM,VIEW_MEDIA_NOW_PLAYING,VIEW_BT_NOW_PLAYING,VIEW_CHANGE_OVERLAY,VIEW_MENU };
 enum { CHANGE_OVERLAY_PRESET };
 enum InputSource : uint8_t {SRC_USB};
 enum { PAGE_MAIN,VISUALIZER_SPECTRUM,FontMedium,FontSmall,UI_W=320,UI_H=240,C_BLACK=0,MEDIA_VOLUME_OVERLAY_MS=1000 };
@@ -34,6 +34,9 @@ enum UiAction {ACT_LEFT,ACT_RIGHT,ACT_SELECT,ACT_BACK,ACT_HOME,ACT_MENU_TOGGLE,
     ACT_VISUALIZER_TOGGLE,ACT_NAV_UP,ACT_NAV_DOWN,ACT_MUTE,ACT_MEDIA_PREVIOUS,
     ACT_MEDIA_NEXT,ACT_MEDIA_PLAY_PAUSE,ACT_MEDIA_STOP};
 static int uiView=VIEW_HOME,featureConfirmReturnView=VIEW_HOME,visualizerPage=VISUALIZER_SPECTRUM,changeOverlayKind=0;
+static constexpr int PAGE_SYSTEM=21;
+static int menuPage=PAGE_MAIN, systemRedraws=0;
+static void drawMenu(){++systemRedraws;}
 static bool mediaVolumeOverlayVisible=false,bluetoothPhoneVolumeOverlay=false,directPagedUiDirty=false;
 static unsigned long mediaVolumeOverlayUntil=0,clockMs=100;
 static unsigned long millis(){return clockMs;}
@@ -122,6 +125,13 @@ int main(){
   }
   dismissMediaVolumeOverlay(true);
   assert(!bluetoothPhoneVolumeOverlay&&displayedVolumeDb()==-12);
+  uiView=VIEW_MENU;menuPage=PAGE_SYSTEM;
+  previous=directPagedStatus;directPagedStatus.masterDb=-15;
+  publishPagedStatusChanges(previous);
+  assert(systemRedraws==1);
+  previous=directPagedStatus;directPagedStatus.masterDb=-12;
+  uiView=VIEW_BT_NOW_PLAYING;publishPagedStatusChanges(previous);
+  assert(systemRedraws==1);
   assert(rotateBluetoothNowPlaying(-1) && written.empty());
   assert(pressBluetoothNowPlaying() && written==std::vector<int>{5});
   assert(dispatchBluetoothNowPlaying(ACT_SELECT) && written.back()==6);

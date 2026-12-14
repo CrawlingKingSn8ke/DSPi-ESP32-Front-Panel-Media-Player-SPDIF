@@ -895,7 +895,9 @@ bool WifiTransferModeController::beginStationConnection() {
   stopMdns();
   WiFi.disconnect(false, false);
   stationConnected_ = false;
+  portENTER_CRITICAL(&stateMux_);
   stationIp_[0] = '\0';
+  portEXIT_CRITICAL(&stateMux_);
   stationConnectStartedMs_ = millis();
   stationConnectPending_ = true;
   WiFi.begin(savedStationSsid_, savedStationPassword_);
@@ -926,13 +928,11 @@ void WifiTransferModeController::serviceStationConnection() {
     if (!stationConnected_ || strcmp(stationIp_, localIp.c_str()) != 0) {
       stationConnected_ = true;
       stationConnectPending_ = false;
-      copyText(stationIp_, sizeof(stationIp_), localIp.c_str());
       char readyMessage[sizeof(message_)] = {0};
       snprintf(readyMessage, sizeof(readyMessage),
-               "LAN %s; direct AP remains ready", stationIp_);
+               "LAN %s; direct AP remains ready", localIp.c_str());
       portENTER_CRITICAL(&stateMux_);
-      // Keep the screen's primary address at 192.168.4.1. It always belongs
-      // to the direct AP; the LAN address is shown in status and on the page.
+      copyText(stationIp_, sizeof(stationIp_), localIp.c_str());
       if (!WifiTransferPolicy::uploadWriterIsActive(uploadPhase_) &&
           !firmwareUpdateActive_) {
         copyText(message_, sizeof(message_), readyMessage);
@@ -951,9 +951,9 @@ void WifiTransferModeController::serviceStationConnection() {
 
   if (stationConnected_) {
     stationConnected_ = false;
-    stationIp_[0] = '\0';
     stopMdns();
     portENTER_CRITICAL(&stateMux_);
+    stationIp_[0] = '\0';
     if (!WifiTransferPolicy::uploadWriterIsActive(uploadPhase_) &&
         !firmwareUpdateActive_) {
       copyText(message_, sizeof(message_),
@@ -1036,11 +1036,11 @@ bool WifiTransferModeController::startSoftApAndServer() {
 
   stationConnectPending_ = false;
   stationConnected_ = false;
-  stationIp_[0] = '\0';
   stopMdns();
   const bool haveSavedStation = loadSavedStationCredentials();
 
   portENTER_CRITICAL(&stateMux_);
+  stationIp_[0] = '\0';
   copyText(ssid_, sizeof(ssid_), localSsid);
   copyText(password_, sizeof(password_), localPassword);
   copyText(numericIp_, sizeof(numericIp_), ip.c_str());
@@ -1312,7 +1312,9 @@ bool WifiTransferModeController::stopHttpAndWifi() {
       Serial.println("WIFI XFER: network stop stage=radio begin");
       stationConnectPending_ = false;
       stationConnected_ = false;
+      portENTER_CRITICAL(&stateMux_);
       stationIp_[0] = '\0';
+      portEXIT_CRITICAL(&stateMux_);
       WiFi.scanDelete();
 
       // One Arduino-core mode transition owns the complete AP+STA shutdown.
@@ -4056,6 +4058,7 @@ void WifiTransferModeController::snapshot(
   result.syncCount = syncCount_;
   copyText(result.currentFile, sizeof(result.currentFile), currentFile_);
   copyText(result.message, sizeof(result.message), message_);
+  copyText(result.stationIp, sizeof(result.stationIp), stationIp_);
   portEXIT_CRITICAL(&stateMux_);
 }
 

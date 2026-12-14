@@ -15,6 +15,8 @@ network_source = next(line for line in network_panel.splitlines()
                       if line.strip().startswith("static bool sourceMatches()"))
 meter_start = sketch.index("void drawLevelBars()\n{")
 meter_end = sketch.index("\n}", meter_start) + 2
+input_pair_start = sketch.index("static DspiProtocol::CoreOutputPair analogVuInputPair()\n{")
+input_pair_end = sketch.index("\n}", input_pair_start) + 2
 list_start = sketch.index("bool isSystemSettingsListPage(MenuPage page)\n{")
 list_end = sketch.index("\n}", list_start) + 2
 start = sketch.index("static DspiProtocol::CommandGate directProtocol;")
@@ -70,6 +72,9 @@ static bool busy=false;
 static bool applyWrite=true;
 static uint8_t muteState=1;
 static float masterDb=-20;
+static float savedMasterDb=-20;
+static uint8_t masterMode=1;
+static unsigned masterSaves=0;
 static uint8_t activePreset=3;
 static unsigned loads=0;
 static bool applyPreset=true;
@@ -93,7 +98,8 @@ static bool dspiRequestInFlight=false;
 enum InputSource : uint8_t { SRC_USB=0, SRC_OPTICAL=1, SRC_MAX=6 };
 constexpr InputSource MEDIA_DSPI_SPDIF_SOURCE=SRC_OPTICAL;
 constexpr uint8_t MEDIA_PICO_SPDIF_RX_PIN=5, REQ_GET_INPUT_SOURCE=0x10;
-static struct {bool connected=false; InputSource source=SRC_USB;} dspi;
+static struct {bool connected=false; InputSource source=SRC_USB;
+  uint16_t peaks[17]{}; uint8_t meterChannelCount=0; uint32_t clipFlags=0;} dspi;
 static bool getExactByte(uint8_t,uint8_t&){return false;}
 static bool setInputSource(InputSource,bool){return false;}
 ROUTE_STATE
@@ -130,6 +136,11 @@ void dspiSendRequest(bool get,uint8_t op,uint16_t value,uint16_t index,const uin
   if(!get){
     assert(device==1);
     if(op==0x61 && index==0x0500 && length==1 && data) {if(applyWrite)muteState=data[0];}
+    else if(op==0x50 && index==0x0500 && length==4 && data) memcpy(&masterDb,data,4);
+    else if(op==0x51 && index==0x0500 && length==1 && data) {assert(muteState==1);masterMode=data[0];}
+    else if(op==0x52 && index==0x0500 && value==0 && length==0 && !data) {
+      assert(muteState==1 && masterMode==0);savedMasterDb=masterDb;++masterSaves;
+    }
     else if(op==0x10 && index==0x0300 && length==1 && data) {if(applyWrite)liveSource=data[0];}
     else if(op==0x23&&index==0x0500&&value==0&&length==4&&data)memcpy(&outputDelay,data,4);
     else if(op==0x30&&index==0x0700&&length==1&&data)loudness=data[0];
@@ -177,6 +188,10 @@ ReadResult dspiReadFrame(UartFrame &frame,uint16_t){
     std::vector<uint8_t> data(4);memcpy(data.data(),&masterDb,4);bytes(data);
   }
   else if(device==1&&r.index==0x0500&&r.opcode==0x60) bytes({0,0,userDbHigh,0xc1});
+  else if(device==1&&r.index==0x0500&&r.opcode==0x51) bytes({masterMode});
+  else if(device==1&&r.index==0x0500&&r.opcode==0x53) {
+    std::vector<uint8_t> data(4);memcpy(data.data(),&savedMasterDb,4);bytes(data);
+  }
   else if(device==1&&r.index==0x0500&&r.opcode==0x61) bytes({muteState});
   else if(device==1&&r.index==0x0500&&r.opcode==0x23) {
     std::vector<uint8_t> data(4);memcpy(data.data(),&outputDelay,4);bytes(data);
@@ -213,6 +228,8 @@ LinkAdmission executePagedLocal(const dspi_request_t &r,uint32_t gen,uint8_t *ou
     if(r.index==0x0500&&r.request==0x61&&r.length==1) muteState=r.payload[0];
     else if(r.index==0x0d00&&r.request==0x56&&r.length==1)btTransportCommand=r.payload[0];
     else if(r.index==0x0500&&r.request==0x50&&r.length==4) memcpy(&masterDb,r.payload,4);
+    else if(r.index==0x0500&&r.request==0x51&&r.length==1) {assert(muteState==1);masterMode=r.payload[0];}
+    else if(r.index==0x0500&&r.request==0x52&&r.length==0) {assert(muteState==1&&!masterMode);savedMasterDb=masterDb;++masterSaves;}
     else if(r.index==0x0200&&r.request==0x11&&r.length==0) {
       assert(masterDb<=-60 && muteState==1);
       ++loads;
@@ -246,12 +263,15 @@ static bool panelOwnsPage(int){return false;}
 static bool isSubSynthPage(int){return false;}
 static bool isTubeLimiterPage(int){return false;}
 LIST_POLICY
+static bool homeMeterInput=false,analogPeakSampleValid=true,volumeMuted=false,over=false;
+static uint8_t meterLeftChannelIndex(){return dspi.meterChannelCount>=17?8:2;}
+INPUT_METER_PAIR
 static struct {
   void setTextSize(int){} void setTextColor(int){} void setCursor(int,int){}
-  void print(const char*){}
+  void print(const char* s){if(!strcmp(s,"OVR"))over=true;}
 } canvasObject,*canvas=&canvasObject;
 static int uiMainText(){return 0;} static int uiClip(){return 0;}
-static bool displayedVolumeMuted(){return false;}
+static bool displayedVolumeMuted(){return volumeMuted;}
 static bool outputClipActive(){return false;}
 static float peakToMeterWidth(unsigned peak,float width){return peak?width:0;}
 static float meterLeftActive=163,meterRightActive=151,meterLeftTrail=192,meterRightTrail=175;
@@ -455,16 +475,48 @@ int main(){
   directPagedStatus.peaks[9]=0;
   drawLevelBars();
   const bool smoothMeters=paintedWidths==std::vector<int>{163,151};
+  volumeMuted=true;
+  paintedWidths.clear(); drawLevelBars(); assert((paintedWidths==std::vector<int>{0,0})&&!over);
+  homeMeterInput=true;directPagedStatus.clipFlags=1;directPagedStatus.activeInputs=2;
+  paintedWidths.clear();drawLevelBars();assert((paintedWidths==std::vector<int>{163,151})&&over);
+  masterDb=-13.5f;
+  assert(refreshDirectMasterLimit()&&directPagedStatus.masterDb==-13.5f);
+  muteState=0;
+  DspiLink::blocked=true;
+  assert(applyDirectMasterLimit(-29.5f)==DspiProtocol::MasterLimitResult::Unavailable && muteState==0 && masterSaves==0);
+  DspiLink::blocked=false;
+  assert(applyDirectMasterLimit(-29.5f)==DspiProtocol::MasterLimitResult::Saved);
+  assert(masterDb==-29.5f && directPagedStatus.masterDb==-29.5f && savedMasterDb==-29.5f && masterSaves==1 && muteState==0);
+  // With neither Console nor Link owning UART, the real direct command filter
+  // must allow the exact zero-payload save, not just the live volume SET.
+  DspiLink::owns=false;
+  now+=1200;
+  serviceDirectPagedStatus();
+  dspiIdentifyDirect();
+  for(unsigned n=0;n<9;++n){now+=150;serviceDirectPagedStatus();}
+  assert(directCoreUsable());
+  const auto rawBeforeLimit=rawRequests, brokerBeforeLimit=brokerRequests;
+  assert(applyDirectMasterLimit(-34.5f)==DspiProtocol::MasterLimitResult::Saved);
+  assert(masterDb==-34.5f && savedMasterDb==-34.5f && masterSaves==2 && !muteState);
+  assert(rawRequests>rawBeforeLimit && brokerRequests==brokerBeforeLimit);
+  const auto rawAfterLimit=rawRequests;
+  UartFrame rejected{};
+  const uint8_t invalid=0;
+  assert(!dspiReadDirectControl({false,0x52,1,0x0500,0},rejected,nullptr));
+  assert(!dspiReadDirectControl({false,0x52,0,0x0500,1},rejected,&invalid));
+  assert(!dspiReadDirectControl({false,0x53,0,0x0500,0},rejected,nullptr));
+  assert(rawRequests==rawAfterLimit && masterSaves==2);
   const bool wirelessList=isSystemSettingsListPage(PAGE_PICO_WIRELESS)&&
       isSystemSettingsListPage(MenuPage(PAGE_PICO_WIFI))&&isSystemSettingsListPage(MenuPage(PAGE_PICO_BLUETOOTH));
   if(!smoothMeters)puts("FAIL: a single zero-peak sample erased both visible meter bars");
   if(!wirelessList)puts("FAIL: Pico Wireless is not using the standard settings list");
   if(!smoothMeters||!wirelessList)return 1;
-  puts("Direct/shared UART: routing, SMB source guard, Link overlays, meter smoothing and Pico list PASS");
+  puts("Direct/shared UART: routing, SMB source guard, Link overlays, meters and exact Master Volume save PASS");
 }
 """.replace("ROUTE_STATE", sketch[route_start:route_end]).replace(
     "SKETCH_DISCOVERY", sketch[start:end]).replace("NETWORK_SOURCE", network_source).replace(
-    "LIST_POLICY", sketch[list_start:list_end]).replace("DRAW_METERS", sketch[meter_start:meter_end]).replace(
+    "LIST_POLICY", sketch[list_start:list_end]).replace("INPUT_METER_PAIR", sketch[input_pair_start:input_pair_end]).replace(
+    "DRAW_METERS", sketch[meter_start:meter_end]).replace(
     "SKETCH_MEDIA", sketch[restore_start:restore_end] + sketch[activate_start:activate_end] +
     sketch[preset_start:preset_end] + sketch[spectrum_start:spectrum_end] + sketch[effects_start:effects_end])
 

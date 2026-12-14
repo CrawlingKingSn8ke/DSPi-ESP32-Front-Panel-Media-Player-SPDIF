@@ -126,6 +126,8 @@ class CommandGate {
         if (id == 0x0324) return request.length == 7;
         if (id == 0x0334 || id == 0x0340) return request.length == 1;
         if (id == 0x0d55) return request.length == 4;
+        if (id == 0x0551) return request.length == 1;
+        if (id == 0x0553) return request.length == 4;
         for (size_t i = 0; i < sizeof(CoreLengths); ++i)
           if (id == CoreIds[i]) return request.length == coreLength(i, meterBytes_);
         return false;
@@ -419,9 +421,12 @@ inline bool coreWriteAllowed(const Profile &profile, const CoreWrite &w) {
   const auto id=r.index|r.opcode;
   if (id==0x0211) return r.address<10 && r.length==0;
   if (r.address) return false;
+  // Master Volume Save is a zero-payload action, separate from the live SET.
+  if (id==0x0552) return r.length==0;
   if (id==0x0310) return r.length==1 && w.bytes[0]<=7 &&
       (w.bytes[0]!=3 || profile.channels.inputs==8);
   if (id==0x0561) return r.length==1 && w.bytes[0]<=1;
+  if (id==0x0551) return r.length==1 && w.bytes[0]<=1;
   if ((id!=0x0550 && id!=0x0560) || r.length!=4) return false;
   CoreWrite checked{};
   return makeCoreVolumeWrite(id==0x0550,coreVolumeReply(w.bytes),checked);
@@ -455,6 +460,37 @@ bool verifyCoreWrite(const Profile &p, const CoreWrite &w, unsigned attempts, Se
     if (read(r,response) && coreWriteMatches(w,response,r.length)) return true;
   }
   return false; // At no point is a SET replayed.
+}
+
+enum class MasterLimitResult : uint8_t { Saved, Unavailable, MuteUnconfirmed, SaveUnconfirmed, RestoreFailed };
+
+template<class Read,class Set,class Save,class Wait>
+MasterLimitResult applyPagedMasterLimit(float db,Read read,Set set,Save save,Wait wait) {
+  CoreWrite target{};
+  uint8_t master[4]{}, mode[1]{}, mute[1]{};
+  if(!makeCoreVolumeWrite(true,db,target) || !read(0x0550,4,master) ||
+     !(coreVolumeReply(master)>=-128 && coreVolumeReply(master)<=0) ||
+     !read(0x0551,1,mode) || mode[0]>1 || !read(0x0561,1,mute) || mute[0]>1)
+    return MasterLimitResult::Unavailable;
+  if(!mute[0] && !set(coreByteWrite(0x0561,1))) return MasterLimitResult::MuteUnconfirmed;
+  if((mode[0] && !set(coreByteWrite(0x0551,0))) || !set(target))
+    return MasterLimitResult::SaveUnconfirmed;
+
+  // A lost acknowledgement is ambiguous, so never replay the flash action.
+  // Only the saved field (and current live value) can confirm the write.
+  save(WireRequest{false,0x52,0,0x0500,0});
+  for(unsigned attempt=0;attempt<5;++attempt){
+    wait(attempt);
+    uint8_t saved[4]{},live[4]{},independent[1]{};
+    if(read(0x0553,4,saved) && coreWriteMatches(target,saved,4) &&
+       read(0x0550,4,live) && coreWriteMatches(target,live,4) &&
+       read(0x0551,1,independent) && independent[0]==0) {
+      if(mute[0] || set(coreByteWrite(0x0561,0))) return MasterLimitResult::Saved;
+      set(coreByteWrite(0x0561,1));
+      return MasterLimitResult::RestoreFailed;
+    }
+  }
+  return MasterLimitResult::SaveUnconfirmed; // Do not unmute an uncertain limit.
 }
 
 inline bool mergePagedMeters(const Profile &profile,const uint8_t *data,size_t length,CoreStatus &out){
