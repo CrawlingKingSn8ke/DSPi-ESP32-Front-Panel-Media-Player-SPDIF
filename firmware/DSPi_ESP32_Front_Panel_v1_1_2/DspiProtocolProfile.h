@@ -122,7 +122,7 @@ class CommandGate {
         if (id == 0x0213) return request.address<10 && request.length==32;
         if (request.address) return false;
         if (id == 0x0215) return request.length==7;
-        if (id == 0x0320) return request.length == 16;
+        if (id == 0x0320 || id == 0x0328) return request.length == 16;
         if (id == 0x0324) return request.length == 7;
         if (id == 0x0334 || id == 0x0340) return request.length == 1;
         if (id == 0x0d55) return request.length == 4;
@@ -187,6 +187,10 @@ struct CoreStatus {
   float userDb = 0, masterDb = 0;
   uint16_t peaks[16]{}; // Inputs, then outputs, using the identified topology.
 };
+
+inline bool isPagedSpdifSource(uint8_t source) {
+  return source == 1 || (source >= 4 && source <= 6);
+}
 
 struct PresetDirectory {
   bool valid=false;

@@ -7856,6 +7856,10 @@ static uint32_t directIdentityRetryAt = 0;
 static DspiProtocol::Profile directPagedProfile{};
 static DspiProtocol::CoreReadSweep directPagedSweep{};
 static DspiProtocol::CoreStatus directPagedStatus{};
+static struct {
+  uint8_t source=0xff, format=0;
+  uint32_t nextRead=0, lastGood=0;
+} directPagedSpdif;
 static uint32_t directPagedPollAt = 0;
 static uint8_t directPagedBusyRetries = 0;
 static bool directPagedUiDirty = false;
@@ -7889,6 +7893,7 @@ void dspiInvalidateDirectIdentity()
   directPagedSweep = {};
   directPagedUiDirty |= directPagedStatus.valid;
   directPagedStatus = {};
+  directPagedSpdif = {};
   directPagedPollAt = 0;
   directPagedBusyRetries = 0;
   directInputMask = 1;
@@ -8140,6 +8145,7 @@ static void serviceDirectPagedStatus()
       if((field!=DspiProtocol::FeedbackSource||previous.source!=directPagedStatus.source)&&
          (field!=DspiProtocol::FeedbackPreset||previous.activePreset!=directPagedStatus.activePreset))
         directPagedFeedback.confirm(field,feedbackRevision);
+      if(previous.source!=directPagedStatus.source) directPagedSpdif={};
       publishPagedStatusChanges(previous);
     }
     directPagedPollAt=millis()+70;
@@ -8163,7 +8169,11 @@ static void serviceDirectPagedStatus()
       return;
     }
   }
-  if(request.index==0x0900)publishPagedStatusChanges(lastShown);
+  if(request.index==0x0900) {
+    if(lastShown.source!=directPagedStatus.source || lastShown.rate!=directPagedStatus.rate)
+      directPagedSpdif={};
+    publishPagedStatusChanges(lastShown);
+  }
   if (initial && directPagedStatus.valid) {
     Serial.printf("DSPi UART: beta3 status: %s, source %u, %lu Hz, user %.2f dB, master %.2f dB, mute %u\n",
                   directPagedStatus.serial, unsigned(directPagedStatus.source),
@@ -8231,6 +8241,34 @@ static bool readDirectCoreValue(uint16_t id,uint8_t length,uint8_t *out)
   const bool ok = readDirectCoreBytes({true,uint8_t(id),0,uint16_t(id & 0xff00),length},out);
   dspiRequestInFlight = false;
   return ok;
+}
+
+static void serviceDirectSpdifFormat()
+{
+  if(uiView!=VIEW_HOME || !directCoreUsable() || dspiRequestInFlight ||
+     !directPagedStatus.rate || !DspiProtocol::isPagedSpdifSource(directPagedStatus.source)) return;
+  const uint8_t source=directPagedStatus.source;
+  if(directPagedSpdif.source!=source) {
+    directPagedSpdif={};
+    directPagedSpdif.source=source;
+  }
+  const uint32_t now=millis();
+  if(directPagedSpdif.nextRead && int32_t(now-directPagedSpdif.nextRead)<0) return;
+  directPagedSpdif.nextRead=now+500;
+  uint8_t bytes[16]{};
+  uint8_t next=directPagedSpdif.format;
+  if(readDirectCoreValue(0x0328,sizeof(bytes),bytes)) {
+    directPagedSpdif.lastGood=now;
+    next=(bytes[0]==1 || bytes[0]==2) ? bytes[0] : 0;
+  } else if(!directCoreUsable() || directPagedStatus.source!=source) {
+    return; // Identity invalidation already discards the cached format.
+  } else if(uint32_t(now-directPagedSpdif.lastGood)>=1600) {
+    next=0;
+  }
+  if(next!=directPagedSpdif.format) {
+    directPagedSpdif.format=next;
+    directPagedUiDirty=true;
+  }
 }
 
 static bool refreshDirectMasterLimit()
@@ -8453,6 +8491,7 @@ static bool runDirectCoreWrite(const DspiProtocol::CoreWrite &w, unsigned attemp
       const auto id = w.request.index | w.request.opcode;
       if (id == 0x0310) {
         directPagedStatus.source = w.bytes[0];
+        directPagedSpdif={};
         directPagedStatus.sourceName[0] = 0;
         memset(directPagedStatus.peaks,0,sizeof(directPagedStatus.peaks));
         directPagedStatus.clipFlags = 0;
@@ -12842,8 +12881,16 @@ String sampleRateText()
 
 String audioMetaText()
 {
-  if (directCoreUsable()) return directPagedStatus.rate
-      ? String("PCM ")+sampleRateTextFor(directPagedStatus.rate) : String("PCM --");
+  if (directCoreUsable()) {
+    if(!directPagedStatus.rate) return "PCM --";
+    const char *codec="PCM ";
+    if(DspiProtocol::isPagedSpdifSource(directPagedStatus.source) &&
+       directPagedSpdif.source==directPagedStatus.source) {
+      if(directPagedSpdif.format==1) codec="AC-3 ";
+      else if(directPagedSpdif.format==2) codec="DTS ";
+    }
+    return String(codec)+sampleRateTextFor(directPagedStatus.rate);
+  }
   if (!dspi.connected) return "NO DSPi";
   if (isSpdifSource(dspi.source) && dspi.spdifState != 2) return "PCM NO LOCK";
   if (dspi.source == SRC_ADAT && dspi.adatState != 3) return "PCM NO LOCK";
@@ -22769,6 +22816,7 @@ void loop()
   bool deferDspiSync = uiView == VIEW_BLE;
   if (!deferDspiSync) {
     serviceDirectPagedStatus();
+    serviceDirectSpdifFormat();
     servicePresetOverlayName();
     if(servicePicoWireless())drawMenu();
     else servicePagedEffectIndicators();

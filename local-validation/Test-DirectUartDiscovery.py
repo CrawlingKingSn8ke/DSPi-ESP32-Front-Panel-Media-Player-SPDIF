@@ -33,6 +33,8 @@ spectrum_start = sketch.index("static bool pagedSpectrumExchange(")
 spectrum_end = sketch.index("static bool spectrumGet(", spectrum_start)
 effects_start = sketch.index("static DspiTxnResult exchangePagedEffect(")
 effects_end = sketch.index("DspiTxnResult dspiGetResult(", effects_start)
+meta_start = sketch.index("String audioMetaText()\n{")
+meta_end = sketch.index("\n}", meta_start) + 2
 code = r"""
 #include "DspiProtocolProfile.h"
 #include "PanelControlMenus.h"
@@ -43,6 +45,7 @@ code = r"""
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <string>
 #include <vector>
 using std::max;
 using DspiProtocol::WireRequest;
@@ -93,12 +96,15 @@ static unsigned wifiWrites=0;
 static uint8_t btTransportCommand=0;
 static uint8_t userDbHigh=0xa0;
 static uint8_t liveSource=7, rxPin=5;
+static uint8_t spdifCodec=0;
+static bool shortCodecReply=false;
 static uint32_t lockRate=48000;
 static bool dspiRequestInFlight=false;
-enum InputSource : uint8_t { SRC_USB=0, SRC_OPTICAL=1, SRC_MAX=6 };
+enum InputSource : uint8_t { SRC_USB=0, SRC_OPTICAL=1, SRC_ADAT=3, SRC_MAX=6 };
 constexpr InputSource MEDIA_DSPI_SPDIF_SOURCE=SRC_OPTICAL;
 constexpr uint8_t MEDIA_PICO_SPDIF_RX_PIN=5, REQ_GET_INPUT_SOURCE=0x10;
 static struct {bool connected=false; InputSource source=SRC_USB;
+  uint8_t spdifState=0,adatState=0; bool spdifNonAudio=false;
   uint16_t peaks[17]{}; uint8_t meterChannelCount=0; uint32_t clipFlags=0;} dspi;
 static bool getExactByte(uint8_t,uint8_t&){return false;}
 static bool setInputSource(InputSource,bool){return false;}
@@ -182,6 +188,10 @@ ReadResult dspiReadFrame(UartFrame &frame,uint16_t){
     bytes({0,0,0,0,0x80,0xbb,0,0,0,0,0,0,0,0,0,0});
   else if(device==1&&r.index==0x0300&&r.opcode==0x10) bytes({liveSource});
   else if(device==1&&r.index==0x0300&&r.opcode==0x24) bytes({4,1,1,rxPin,6,7,8});
+  else if(device==1&&r.index==0x0300&&r.opcode==0x28) {
+    assert(r.length==16);
+    std::vector<uint8_t> data(shortCodecReply?15:16); data[0]=spdifCodec; bytes(data);
+  }
   else if(device==1&&r.index==0x0300&&r.opcode==0x20)
     bytes({2,liveSource,0,0,uint8_t(lockRate),uint8_t(lockRate>>8),0,0,0,0,0,0,0,0,0,0});
   else if(device==1&&r.index==0x0500&&r.opcode==0x50) {
@@ -266,6 +276,11 @@ LIST_POLICY
 static bool homeMeterInput=false,analogPeakSampleValid=true,volumeMuted=false,over=false;
 static uint8_t meterLeftChannelIndex(){return dspi.meterChannelCount>=17?8:2;}
 INPUT_METER_PAIR
+using String=std::string;
+static bool isSpdifSource(InputSource s){return s==1||(s>=4&&s<=6);}
+static String sampleRateTextFor(uint32_t hz){return hz==48000?"48.0kHz":"";}
+static String sampleRateText(){return "48.0kHz";}
+AUDIO_META_LABEL
 static struct {
   void setTextSize(int){} void setTextColor(int){} void setCursor(int,int){}
   void print(const char* s){if(!strcmp(s,"OVR"))over=true;}
@@ -487,6 +502,13 @@ int main(){
   DspiLink::blocked=false;
   assert(applyDirectMasterLimit(-29.5f)==DspiProtocol::MasterLimitResult::Saved);
   assert(masterDb==-29.5f && directPagedStatus.masterDb==-29.5f && savedMasterDb==-29.5f && masterSaves==1 && muteState==0);
+  uiView=VIEW_HOME;
+  directPagedStatus.source=1;directPagedStatus.rate=48000;
+  spdifCodec=2;
+  const unsigned linkCodecReads=brokerRequests;
+  serviceDirectSpdifFormat();
+  assert(audioMetaText()=="DTS 48.0kHz" && brokerRequests==linkCodecReads+1);
+  assert(rawRequests==rawBefore); // Read through the Link owner, never around it.
   // With neither Console nor Link owning UART, the real direct command filter
   // must allow the exact zero-payload save, not just the live volume SET.
   DspiLink::owns=false;
@@ -506,17 +528,48 @@ int main(){
   assert(!dspiReadDirectControl({false,0x52,0,0x0500,1},rejected,&invalid));
   assert(!dspiReadDirectControl({false,0x53,0,0x0500,0},rejected,nullptr));
   assert(rawRequests==rawAfterLimit && masterSaves==2);
+  uiView=VIEW_HOME;
+  directPagedStatus.source=1;
+  directPagedStatus.rate=48000;
+  spdifCodec=1;directPagedUiDirty=false;
+  serviceDirectSpdifFormat();
+  assert(audioMetaText()=="AC-3 48.0kHz" && directPagedUiDirty);
+  const unsigned codecReads=rawRequests;
+  serviceDirectSpdifFormat();
+  assert(rawRequests==codecReads);
+  spdifCodec=2;now+=600;serviceDirectSpdifFormat();
+  assert(audioMetaText()=="DTS 48.0kHz");
+  shortCodecReply=true;now+=600;serviceDirectSpdifFormat();
+  assert(audioMetaText()=="DTS 48.0kHz"); // brief missed read is not a format change
+  now+=1700;serviceDirectSpdifFormat();
+  assert(audioMetaText()=="PCM 48.0kHz"); // don't keep stale codec forever
+  shortCodecReply=false;now+=600;serviceDirectSpdifFormat();
+  assert(audioMetaText()=="DTS 48.0kHz");
+  assert(runDirectCoreWrite(DspiProtocol::coreByteWrite(0x0310,0),2));
+  directPagedStatus.rate=48000;
+  const unsigned beforeUsb=rawRequests;
+  serviceDirectSpdifFormat();
+  assert(audioMetaText()=="PCM 48.0kHz" && rawRequests==beforeUsb);
+  assert(runDirectCoreWrite(DspiProtocol::coreByteWrite(0x0310,4),2));
+  directPagedStatus.rate=48000;
+  assert(audioMetaText()=="PCM 48.0kHz"); // previous S/PDIF port's codec was discarded
+  spdifCodec=1;serviceDirectSpdifFormat();
+  assert(audioMetaText()=="AC-3 48.0kHz");
+  spdifCodec=0;now+=600;serviceDirectSpdifFormat();
+  assert(audioMetaText()=="PCM 48.0kHz");
+  directPagedStatus.rate=0;
+  assert(audioMetaText()=="PCM --");
   const bool wirelessList=isSystemSettingsListPage(PAGE_PICO_WIRELESS)&&
       isSystemSettingsListPage(MenuPage(PAGE_PICO_WIFI))&&isSystemSettingsListPage(MenuPage(PAGE_PICO_BLUETOOTH));
   if(!smoothMeters)puts("FAIL: a single zero-peak sample erased both visible meter bars");
   if(!wirelessList)puts("FAIL: Pico Wireless is not using the standard settings list");
   if(!smoothMeters||!wirelessList)return 1;
-  puts("Direct/shared UART: routing, SMB source guard, Link overlays, meters and exact Master Volume save PASS");
+  puts("Direct/shared UART: routing, Link overlays, meters, Master Volume save and S/PDIF codec labels PASS");
 }
 """.replace("ROUTE_STATE", sketch[route_start:route_end]).replace(
     "SKETCH_DISCOVERY", sketch[start:end]).replace("NETWORK_SOURCE", network_source).replace(
     "LIST_POLICY", sketch[list_start:list_end]).replace("INPUT_METER_PAIR", sketch[input_pair_start:input_pair_end]).replace(
-    "DRAW_METERS", sketch[meter_start:meter_end]).replace(
+    "DRAW_METERS", sketch[meter_start:meter_end]).replace("AUDIO_META_LABEL", sketch[meta_start:meta_end]).replace(
     "SKETCH_MEDIA", sketch[restore_start:restore_end] + sketch[activate_start:activate_end] +
     sketch[preset_start:preset_end] + sketch[spectrum_start:spectrum_end] + sketch[effects_start:effects_end])
 
