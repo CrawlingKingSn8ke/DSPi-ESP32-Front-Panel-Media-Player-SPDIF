@@ -5392,15 +5392,16 @@ enum VuColourChoice : uint8_t {
   VU_COLOUR_AMBER = 2,
   VU_COLOUR_MAGENTA = 3,
   VU_COLOUR_WARM_WHITE = 4,
-  VU_COLOUR_RED = 5
+  VU_COLOUR_RED = 5,
+  VU_COLOUR_TUNGSTEN = 6,
+  VU_COLOUR_SLATE_BLUE = 7,
+  VU_COLOUR_SAGE_GREEN = 8
 };
 
-static constexpr uint8_t VU_COLOUR_CHOICE_COUNT = 6;
+static constexpr uint8_t VU_COLOUR_CHOICE_COUNT = 9;
 
-// Ten colour families, with three display-safe shades in each family. The
-// accepted legacy colours occupy the middle position in their family so
-// migration is bit-exact. Accent deliberately starts after the three neutral
-// shades: white must never become an informational/selection colour.
+// Saved IDs are append-only. Picker order is separate so new shades sit next
+// to their family without changing any stored theme, preset or spectrum ID.
 enum ThemePaletteIndex : uint8_t {
   PALETTE_WARM_WHITE = 0,
   PALETTE_SOFT_WHITE,
@@ -5434,9 +5435,9 @@ enum ThemePaletteIndex : uint8_t {
   PALETTE_DEEP_MAGENTA
 };
 
-static constexpr uint8_t THEME_PALETTE_SHADE_COUNT = 3;
-static constexpr uint8_t THEME_PALETTE_COUNT = 30;
-static constexpr uint8_t ACCENT_PALETTE_FIRST = PALETTE_ROSE;
+static constexpr uint8_t THEME_PALETTE_COUNT = 51;
+static constexpr uint8_t THEME_NEUTRAL_COUNT = 6;
+static constexpr uint8_t THEME_COLOUR_FAMILY_SIZE = 5;
 static constexpr uint8_t THEME_SETTINGS_VERSION = 3;
 
 #define RGB565_CONST(r, g, b) \
@@ -5454,7 +5455,49 @@ static constexpr uint16_t THEME_PALETTE[THEME_PALETTE_COUNT] = {
   RGB565_CONST(214, 221, 255), RGB565_CONST(136, 155, 255), RGB565_CONST(  0,  40, 255),
   RGB565_CONST(240, 218, 255), RGB565_CONST(220, 160, 255), RGB565_CONST(198,   0, 255),
   RGB565_CONST(255, 218, 250), RGB565_CONST(255, 160, 244), RGB565_CONST(255,   0, 238),
+  RGB565_CONST(244, 249, 244), RGB565_CONST(255, 239, 210), RGB565_CONST(208, 214, 222),
+  RGB565_CONST(214, 128, 142), RGB565_CONST(210,  87, 110), // red
+  RGB565_CONST(206, 129,  99), RGB565_CONST(235, 153, 108), // orange
+  RGB565_CONST(239, 213, 171), RGB565_CONST(222, 178,  99), // amber
+  RGB565_CONST(236, 246, 169), RGB565_CONST(175, 187,  83), // lime
+  RGB565_CONST(166, 191, 149), RGB565_CONST( 55, 179, 122), // green
+  RGB565_CONST(130, 198, 192), RGB565_CONST( 61, 153, 177), // teal
+  RGB565_CONST(126, 154, 183), RGB565_CONST( 85, 124, 217), // blue
+  RGB565_CONST(180, 155, 199), RGB565_CONST(191, 115, 220), // purple
+  RGB565_CONST(225, 157, 184), RGB565_CONST(210,  89, 176), // pink
 };
+
+static constexpr const char* THEME_PALETTE_NAMES[THEME_PALETTE_COUNT] = {
+  "Warm White", "Cool White", "Pure White",
+  "Rose", "Soft Red", "Red",
+  "Peach", "Apricot", "Orange",
+  "Pale Gold", "Soft Yellow", "Gold",
+  "Pale Lime", "Soft Lime", "Lime",
+  "Mint", "Soft Green", "Emerald",
+  "Ice Cyan", "Cyan", "Teal",
+  "Sky Blue", "Cornflower", "Royal Blue",
+  "Lavender", "Orchid", "Violet",
+  "Pink", "Soft Magenta", "Magenta",
+  "Porcelain", "Ivory", "Pearl Grey",
+  "Dusty Rose", "Raspberry", "Terracotta", "Copper", "Champagne", "Honey",
+  "Citron", "Olive", "Sage", "Jade",
+  "Glacier", "Petrol Blue", "Slate Blue", "Denim", "Heather", "Amethyst",
+  "Blush", "Mulberry"
+};
+
+static constexpr uint8_t THEME_PICKER_ORDER[] = {
+   2,30, 0,31, 1,32,
+   3, 4,33,34, 5,
+   6, 7,35,36, 8,
+   9,37,10,38,11,
+  12,13,39,40,14,
+  15,16,41,42,17,
+  18,19,43,44,20,
+  21,45,22,23,46,
+  24,25,47,48,26,
+  27,28,49,50,29
+};
+static_assert(sizeof(THEME_PICKER_ORDER)==THEME_PALETTE_COUNT,"Missing picker shades");
 
 struct ThemeSettingsRecord {
   uint8_t version;
@@ -6579,6 +6622,27 @@ uint16_t themePaletteColour(uint8_t index)
   return THEME_PALETTE[index < THEME_PALETTE_COUNT ? index : PALETTE_WHITE];
 }
 
+static constexpr bool themeAccentAllowed(uint8_t id)
+{
+  return id>=PALETTE_ROSE && id<THEME_PALETTE_COUNT && (id<30 || id>=33);
+}
+
+static uint8_t themePickerPosition(uint8_t id)
+{
+  for(uint8_t i=0;i<THEME_PALETTE_COUNT;++i)if(THEME_PICKER_ORDER[i]==id)return i;
+  return 0; // Pure White
+}
+
+static uint8_t nextThemePalette(uint8_t id,int direction,bool accent)
+{
+  if(!direction)return id;
+  const int first=accent ? THEME_NEUTRAL_COUNT : 0;
+  const int count=THEME_PALETTE_COUNT-first;
+  const int position=themePickerPosition(id);
+  if(position<first)return THEME_PICKER_ORDER[direction>0 ? first : THEME_PALETTE_COUNT-1];
+  return THEME_PICKER_ORDER[first+(position-first+direction%count+count)%count];
+}
+
 void setDefaultSpectrumBarColours()
 {
   spectrumBarColours.version = SPECTRUM_BAR_COLOURS_VERSION;
@@ -6683,7 +6747,10 @@ String vuColourChoiceText(VuColourChoice choice)
     case VU_COLOUR_GREEN: return "Green";
     case VU_COLOUR_AMBER: return "Amber";
     case VU_COLOUR_MAGENTA: return "Magenta";
-    case VU_COLOUR_WARM_WHITE: return "Warm White";
+    case VU_COLOUR_WARM_WHITE: return "White";
+    case VU_COLOUR_TUNGSTEN: return "Tungsten";
+    case VU_COLOUR_SLATE_BLUE: return "Slate Blue";
+    case VU_COLOUR_SAGE_GREEN: return "Sage Green";
     case VU_COLOUR_RED: return "Red";
     case VU_COLOUR_CYAN:
     default: return "Cyan";
@@ -6737,6 +6804,9 @@ uint16_t uiAnalogVuColourForChoice(VuColourChoice choice)
     case VU_COLOUR_AMBER: return C_THEME_AMBER;
     case VU_COLOUR_MAGENTA: return C_THEME_PINK;
     case VU_COLOUR_WARM_WHITE: return C_WARM_WHITE;
+    case VU_COLOUR_TUNGSTEN: return RGB565_CONST(255, 214, 160);
+    case VU_COLOUR_SLATE_BLUE: return RGB565_CONST(143, 176, 216);
+    case VU_COLOUR_SAGE_GREEN: return RGB565_CONST(163, 195, 146);
     case VU_COLOUR_RED: return C_THEME_RED;
     case VU_COLOUR_CYAN:
     default: return C_CYAN;
@@ -6807,8 +6877,7 @@ bool presetPanelSettingsRecordValid(const PresetPanelSettingsRecord &record)
          (record.dim % 10) == 0 &&
          record.timeoutAction <= SCREEN_TIMEOUT_ANALOG_VU &&
          record.mainTextPalette < THEME_PALETTE_COUNT &&
-         record.accentPalette >= ACCENT_PALETTE_FIRST &&
-         record.accentPalette < THEME_PALETTE_COUNT &&
+         themeAccentAllowed(record.accentPalette) &&
          record.meterPalette < THEME_PALETTE_COUNT &&
          record.analogVu < VU_COLOUR_CHOICE_COUNT;
 }
@@ -14924,17 +14993,19 @@ void drawPaletteSwatchEditor(int16_t y)
   canvas->fillCircle(UI_W / 2, centreY, 34, colour);
   canvas->drawCircle(UI_W / 2, centreY, 35, uiMainText());
 
-  // The three smaller swatches show the complete shade family without adding
-  // colour-name text. The active shade has a bright outer ring.
-  const uint8_t familyFirst =
-      (selected / THEME_PALETTE_SHADE_COUNT) * THEME_PALETTE_SHADE_COUNT;
-  for (uint8_t shade = 0; shade < THEME_PALETTE_SHADE_COUNT; shade++) {
-    const int16_t x = UI_W / 2 - 34 + shade * 34;
-    const uint8_t paletteIndex = familyFirst + shade;
+  const uint8_t position = themePickerPosition(selected);
+  const uint8_t count = position < THEME_NEUTRAL_COUNT
+      ? THEME_NEUTRAL_COUNT : THEME_COLOUR_FAMILY_SIZE;
+  const uint8_t familyFirst = position < THEME_NEUTRAL_COUNT ? 0 :
+      THEME_NEUTRAL_COUNT + ((position-THEME_NEUTRAL_COUNT)/count)*count;
+  for (uint8_t shade = 0; shade < count; shade++) {
+    const int16_t x = UI_W / 2 + (2 * shade - (count - 1)) * 17;
+    const uint8_t paletteIndex = THEME_PICKER_ORDER[familyFirst + shade];
     canvas->fillCircle(x, y + 88, 8, themePaletteColour(paletteIndex));
     canvas->drawCircle(x, y + 88, paletteIndex == selected ? 10 : 9,
                        paletteIndex == selected ? uiMainText() : uiDimText());
   }
+  drawFontCentred(FontSmall, y + 107, THEME_PALETTE_NAMES[selected], uiMainText());
 }
 
 void drawAnalogVuSwatchEditor(int16_t y)
@@ -14945,16 +15016,14 @@ void drawAnalogVuSwatchEditor(int16_t y)
   const uint16_t colour = uiAnalogVuColourForChoice(choice);
   canvas->fillCircle(UI_W / 2, y + 28, 27, colour);
   canvas->drawCircle(UI_W / 2, y + 28, 28, uiMainText());
-  drawFontCentredGlowColour(FontMedium, y + 61,
-                            vuColourChoiceText(choice), uiMainText());
-
   for (uint8_t index = 0; index < VU_COLOUR_CHOICE_COUNT; ++index) {
-    const int16_t x = uiAnalogSwatchX(index);
-    canvas->fillCircle(x, y + 103, 7,
+    const int16_t x = uiAnalogSwatchX(index, VU_COLOUR_CHOICE_COUNT);
+    canvas->fillCircle(x, y + 88, 7,
                        uiAnalogVuColourForChoice((VuColourChoice)index));
-    canvas->drawCircle(x, y + 103, index == selected ? 9 : 8,
+    canvas->drawCircle(x, y + 88, index == selected ? 9 : 8,
                        index == selected ? uiMainText() : uiDimText());
   }
+  drawFontCentred(FontSmall, y + 107, vuColourChoiceText(choice), uiMainText());
 }
 
 void drawMenuValue(int16_t y, const String &value)
@@ -17076,16 +17145,10 @@ void adjustEdit(int direction)
       if (next != 0xff) editInt = next;
     }
   } else if (menuPage == PAGE_SPECTRUM_COLOURS) {
-    editInt = wrapEditInt(editInt, direction, 1, 0,
-                          THEME_PALETTE_COUNT - 1);
+    editInt = nextThemePalette(editInt,direction,false);
   } else if (menuPage == PAGE_THEME) {
-    if (menuIndex == 1) {
-      editInt = wrapEditInt(editInt, direction, 1,
-                            ACCENT_PALETTE_FIRST,
-                            THEME_PALETTE_COUNT - 1);
-    } else if (menuIndex < 3 || menuIndex == 5) {
-      editInt = wrapEditInt(editInt, direction, 1, 0,
-                            THEME_PALETTE_COUNT - 1);
+    if (menuIndex < 3 || menuIndex == 5) {
+      editInt = nextThemePalette(editInt,direction,menuIndex==1);
     } else if (menuIndex == 3) {
       editInt = wrapEditInt(editInt, direction, 1, 0,
                             VU_COLOUR_CHOICE_COUNT - 1);
@@ -17308,7 +17371,8 @@ void applyEdit()
     if (menuIndex == 4) retroTheme.enabled = constrain(editInt,0,1);
     else if (menuIndex == 5) retroTheme.volume = constrain(editInt,0,THEME_PALETTE_COUNT-1);
     else if (retroTheme.enabled && menuIndex < 3) {
-      const uint8_t selected = constrain(editInt,menuIndex == 1 ? ACCENT_PALETTE_FIRST : 0,THEME_PALETTE_COUNT-1);
+      const uint8_t selected = menuIndex == 1 && !themeAccentAllowed(editInt)
+          ? PALETTE_ROSE : constrain(editInt,0,THEME_PALETTE_COUNT-1);
       if (menuIndex == 0) retroTheme.text = selected;
       else if (menuIndex == 1) retroTheme.accent = selected;
       else retroTheme.meters = selected;
@@ -17316,8 +17380,7 @@ void applyEdit()
       mainTextPaletteIndex = (uint8_t)constrain(
           editInt, 0, THEME_PALETTE_COUNT - 1);
     } else if (menuIndex == 1) {
-      accentPaletteIndex = (uint8_t)constrain(
-          editInt, ACCENT_PALETTE_FIRST, THEME_PALETTE_COUNT - 1);
+      accentPaletteIndex = themeAccentAllowed(editInt) ? editInt : PALETTE_ROSE;
     } else if (menuIndex == 2) {
       volumeMeterPaletteIndex = (uint8_t)constrain(
           editInt, 0, THEME_PALETTE_COUNT - 1);
@@ -22262,8 +22325,7 @@ void setup()
     preferences.getBytes("theme_cfg", &storedTheme, sizeof(storedTheme));
     if (storedTheme.version == THEME_SETTINGS_VERSION &&
         storedTheme.mainTextPalette < THEME_PALETTE_COUNT &&
-        storedTheme.accentPalette >= ACCENT_PALETTE_FIRST &&
-        storedTheme.accentPalette < THEME_PALETTE_COUNT &&
+        themeAccentAllowed(storedTheme.accentPalette) &&
         storedTheme.meterPalette < THEME_PALETTE_COUNT &&
         storedTheme.analogVu < VU_COLOUR_CHOICE_COUNT) {
       mainTextPaletteIndex = storedTheme.mainTextPalette;

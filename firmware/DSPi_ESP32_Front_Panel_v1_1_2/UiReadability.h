@@ -162,7 +162,7 @@ inline uint8_t uiSourceAnnouncementScale(int16_t width,int16_t maximum){
   return static_cast<uint8_t>(scale<UI_SOURCE_MIN_SCALE?UI_SOURCE_MIN_SCALE:scale);
 }
 
-constexpr int16_t uiAnalogSwatchX(uint8_t index)
+constexpr int16_t uiAnalogSwatchX(uint8_t index, uint8_t count=6)
 {
-  return static_cast<int16_t>(65 + index * 38);
+  return static_cast<int16_t>(160 + (2*index-(count-1))*(count>6 ? 14 : 19));
 }
