@@ -98,6 +98,7 @@ static uint8_t userDbHigh=0xa0;
 static uint8_t liveSource=7, rxPin=5;
 static uint8_t spdifCodec=0;
 static bool shortCodecReply=false;
+static bool lostCodecReply=false;
 static uint32_t lockRate=48000;
 static bool dspiRequestInFlight=false;
 enum InputSource : uint8_t { SRC_USB=0, SRC_OPTICAL=1, SRC_ADAT=3, SRC_MAX=6 };
@@ -167,6 +168,7 @@ ReadResult dspiReadFrame(UartFrame &frame,uint16_t){
   frame.type=UART_RESP_GET;
   const auto &r=requests.back();
   if(!r.get){frame.type=UART_RESP_SET;return DSPI_FRAME_OK;}
+  if(lostCodecReply&&r.index==0x0300&&r.opcode==0x28)return DSPI_FRAME_TIMEOUT;
   if(r.index==0x0200&&r.opcode==0x13)assert(r.address<10);
   else if(r.index==0x0300&&r.opcode==0x12)assert(r.address<8);
   else if(r.index==0x0900&&r.opcode==0x23)assert(r.address<8);
@@ -207,7 +209,7 @@ ReadResult dspiReadFrame(UartFrame &frame,uint16_t){
     std::vector<uint8_t> data(4);memcpy(data.data(),&outputDelay,4);bytes(data);
   }
   else if(device==1&&r.index==0x0200&&r.opcode==0x14) bytes({activePreset});
-  else if(device==1&&r.index==0x0200&&r.opcode==0x15) bytes({uint8_t(occupiedPresets),uint8_t(occupiedPresets>>8),0,0,activePreset,0,1});
+  else if(device==1&&r.index==0x0200&&r.opcode==0x15) bytes({uint8_t(occupiedPresets),uint8_t(occupiedPresets>>8),0,0,activePreset,0,0});
   else if(device==1&&r.index==0x0200&&r.opcode==0x13) {
     auto name=std::vector<uint8_t>(32);memcpy(name.data(),presetNames[r.address],32);bytes(name);
   }
@@ -493,6 +495,7 @@ int main(){
   volumeMuted=true;
   paintedWidths.clear(); drawLevelBars(); assert((paintedWidths==std::vector<int>{0,0})&&!over);
   homeMeterInput=true;directPagedStatus.clipFlags=1;directPagedStatus.activeInputs=2;
+  directPagedClip.observe(1,now);
   paintedWidths.clear();drawLevelBars();assert((paintedWidths==std::vector<int>{163,151})&&over);
   masterDb=-13.5f;
   assert(refreshDirectMasterLimit()&&directPagedStatus.masterDb==-13.5f);
@@ -545,6 +548,10 @@ int main(){
   assert(audioMetaText()=="PCM 48.0kHz"); // don't keep stale codec forever
   shortCodecReply=false;now+=600;serviceDirectSpdifFormat();
   assert(audioMetaText()=="DTS 48.0kHz");
+  lostCodecReply=true;now+=600;serviceDirectSpdifFormat();
+  assert(directCoreUsable()&&audioMetaText()=="DTS 48.0kHz" &&
+         requests.back().index==0x0100 && requests.back().opcode==0x10);
+  lostCodecReply=false;
   assert(runDirectCoreWrite(DspiProtocol::coreByteWrite(0x0310,0),2));
   directPagedStatus.rate=48000;
   const unsigned beforeUsb=rawRequests;

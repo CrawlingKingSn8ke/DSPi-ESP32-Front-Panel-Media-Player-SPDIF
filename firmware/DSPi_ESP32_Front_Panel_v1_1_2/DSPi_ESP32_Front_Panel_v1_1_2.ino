@@ -1,5 +1,5 @@
 /*
-  DSPi ESP32 Control Panel v1.6.0
+  DSPi ESP32 Control Panel v1.6.1
   Target DSPi firmware: compatible v1.1.6 (runtime version readback)
 
   Board:
@@ -7856,6 +7856,8 @@ static uint32_t directIdentityRetryAt = 0;
 static DspiProtocol::Profile directPagedProfile{};
 static DspiProtocol::CoreReadSweep directPagedSweep{};
 static DspiProtocol::CoreStatus directPagedStatus{};
+static DspiProtocol::ClipHold directPagedClip;
+static uint32_t directPagedMeterAt=0;
 static struct {
   uint8_t source=0xff, format=0;
   uint32_t nextRead=0, lastGood=0;
@@ -7893,6 +7895,8 @@ void dspiInvalidateDirectIdentity()
   directPagedSweep = {};
   directPagedUiDirty |= directPagedStatus.valid;
   directPagedStatus = {};
+  directPagedClip={};
+  directPagedMeterAt=0;
   directPagedSpdif = {};
   directPagedPollAt = 0;
   directPagedBusyRetries = 0;
@@ -8145,7 +8149,10 @@ static void serviceDirectPagedStatus()
       if((field!=DspiProtocol::FeedbackSource||previous.source!=directPagedStatus.source)&&
          (field!=DspiProtocol::FeedbackPreset||previous.activePreset!=directPagedStatus.activePreset))
         directPagedFeedback.confirm(field,feedbackRevision);
-      if(previous.source!=directPagedStatus.source) directPagedSpdif={};
+      if(previous.source!=directPagedStatus.source) {
+        directPagedSpdif={};
+        directPagedMeterAt=0;
+      }
       publishPagedStatusChanges(previous);
     }
     directPagedPollAt=millis()+70;
@@ -8170,6 +8177,8 @@ static void serviceDirectPagedStatus()
     }
   }
   if(request.index==0x0900) {
+    directPagedMeterAt=millis();
+    directPagedClip.observe(directPagedStatus.clipFlags,directPagedMeterAt);
     if(lastShown.source!=directPagedStatus.source || lastShown.rate!=directPagedStatus.rate)
       directPagedSpdif={};
     publishPagedStatusChanges(lastShown);
@@ -8219,13 +8228,26 @@ static void directCoreWireLost()
   directIdentityRetryAt = millis() + 1000;
 }
 
-static bool readDirectCoreBytes(const DspiProtocol::WireRequest &r, uint8_t *out)
+static bool readDirectCoreBytes(const DspiProtocol::WireRequest &r, uint8_t *out,
+                                bool optional = false)
 {
   if (!directCoreUsable() || !r.get || !directProtocol.admits(r)) return false;
   UartFrame frame{};
   const auto result=exchangePagedCore(r,frame,nullptr);
   if (result==PagedCoreExchange::Busy) return false;
   if (result!=PagedCoreExchange::Answered) {
+    if (optional) {
+      // The Link worker owns its own recovery. On direct UART, fence any
+      // late codec reply with a signature-checked INFO before the next GET.
+      if (DspiLink::transportOwnsUart()) {
+        if (directCoreUsable()) return false;
+      } else {
+        UartFrame fence{};
+        if (dspiReadDirectControl({true,0x10,0,0x0100,16},fence,nullptr) &&
+            !fence.status && fence.length==16 && !memcmp(fence.payload,"DSPi",4))
+          return false;
+      }
+    }
     directCoreWireLost();
     return false;
   }
@@ -8234,13 +8256,18 @@ static bool readDirectCoreBytes(const DspiProtocol::WireRequest &r, uint8_t *out
   return true;
 }
 
-static bool readDirectCoreValue(uint16_t id,uint8_t length,uint8_t *out)
+static bool readDirectCoreValueImpl(uint16_t id,uint8_t length,uint8_t *out,bool optional)
 {
   if (dspiRequestInFlight || !directCoreUsable()) return false;
   dspiRequestInFlight = true;
-  const bool ok = readDirectCoreBytes({true,uint8_t(id),0,uint16_t(id & 0xff00),length},out);
+  const bool ok = readDirectCoreBytes({true,uint8_t(id),0,uint16_t(id & 0xff00),length},out,optional);
   dspiRequestInFlight = false;
   return ok;
+}
+
+static bool readDirectCoreValue(uint16_t id,uint8_t length,uint8_t *out)
+{
+  return readDirectCoreValueImpl(id,length,out,false);
 }
 
 static void serviceDirectSpdifFormat()
@@ -8257,7 +8284,7 @@ static void serviceDirectSpdifFormat()
   directPagedSpdif.nextRead=now+500;
   uint8_t bytes[16]{};
   uint8_t next=directPagedSpdif.format;
-  if(readDirectCoreValue(0x0328,sizeof(bytes),bytes)) {
+  if(readDirectCoreValueImpl(0x0328,sizeof(bytes),bytes,true)) {
     directPagedSpdif.lastGood=now;
     next=(bytes[0]==1 || bytes[0]==2) ? bytes[0] : 0;
   } else if(!directCoreUsable() || directPagedStatus.source!=source) {
@@ -8492,6 +8519,7 @@ static bool runDirectCoreWrite(const DspiProtocol::CoreWrite &w, unsigned attemp
       if (id == 0x0310) {
         directPagedStatus.source = w.bytes[0];
         directPagedSpdif={};
+        directPagedMeterAt=0;
         directPagedStatus.sourceName[0] = 0;
         memset(directPagedStatus.peaks,0,sizeof(directPagedStatus.peaks));
         directPagedStatus.clipFlags = 0;
@@ -11490,9 +11518,15 @@ void serviceMediaTrackTransition()
   }
 }
 
+static const char* pendingMediaStopReason=nullptr; // All callers pass static strings.
+
 void stopMediaPlayback(const char *reason)
 {
-  if(!networkStopForMediaGuard())Serial.println("NETWORK: stop still pending; flash guard remains closed");
+  if(!networkStopForMediaGuard()){
+    pendingMediaStopReason=reason;
+    return;
+  }
+  pendingMediaStopReason=nullptr;
   cancelMediaTrackTransition();
   cancelMediaArtworkRequest(true);
   if (mediaPlayerPoc.playbackState() != MediaPlaybackState::Stopped) {
@@ -12244,7 +12278,8 @@ static bool loadDirectPagedPreset(uint8_t slot,bool announce)
   if (!readDirectCoreValue(0x0550,4,master) ||
       !readDirectCoreValue(0x0561,1,mute) || mute[0]>1) return false;
   float confirmedUser=0;
-  const bool loaded=DspiProtocol::guardedPresetLoad(slot,DspiProtocol::coreVolumeReply(master),mute[0]!=0,
+  if(directory[6]>1)return false;
+  const bool loaded=DspiProtocol::guardedPresetLoad(slot,DspiProtocol::coreVolumeReply(master),mute[0]!=0,directory[6]==1,
     [](float db){
       DspiProtocol::CoreWrite w{};
       return DspiProtocol::makeCoreVolumeWrite(true,db,w)&&runDirectCoreWrite(w,3);
@@ -12266,6 +12301,12 @@ static bool loadDirectPagedPreset(uint8_t slot,bool announce)
         delay(60);
       }
       return false;
+    },
+    [](float &db){
+      uint8_t actual[4]{};
+      if(!readDirectCoreValue(0x0550,4,actual))return false;
+      db=DspiProtocol::coreVolumeReply(actual);
+      return true;
     },
     [&](){
       delay(120);
@@ -13755,8 +13796,11 @@ void serviceScreenPower()
   serviceBacklightFade();
 }
 
+static bool homeMeterStripValid=false;
+
 void flushCanvasLocked()
 {
+  homeMeterStripValid=false;
   mediaSharedSpiLock();
   canvas->flush();
   mediaSharedSpiUnlock();
@@ -13765,6 +13809,7 @@ void flushCanvasLocked()
 bool flushCanvasTryLocked(uint32_t timeoutMs)
 {
   if (!mediaSharedSpiTryLock(timeoutMs)) return false;
+  homeMeterStripValid=false;
   canvas->flush();
   mediaSharedSpiUnlock();
   return true;
@@ -13795,7 +13840,8 @@ void flushCanvasRegionLocked(int16_t x, int16_t y, int16_t w, int16_t h)
   // at a time keeps marquee/transport animations to a few kilobytes rather
   // than blocking the shared SD/LCD bus with a full 153.6 kB frame.
   mediaSharedSpiLock();
-  for (int16_t row = 0; row < h; row++) {
+  if(x==0&&w==UI_W) panel->draw16bitRGBBitmap(0,y,framebuffer+int32_t(y)*UI_W,w,h);
+  else for (int16_t row = 0; row < h; row++) {
     panel->draw16bitRGBBitmap(x, y + row,
                              framebuffer + (int32_t)(y + row) * UI_W + x,
                              w, 1);
@@ -14354,7 +14400,7 @@ static DspiProtocol::CoreOutputPair analogVuInputPair()
   if(directCoreUsable()){
     const auto &p=directPagedProfile;
     return DspiProtocol::meterTapPair(directPagedStatus.peaks,p.channels.inputs+p.channels.outputs,
-        p.channels.inputs,directPagedStatus.activeInputs,directPagedStatus.clipFlags,true);
+        p.channels.inputs,directPagedStatus.activeInputs,directPagedClip.active(millis()),true);
   }
   if(!dspi.connected)return {};
   return DspiProtocol::meterTapPair(dspi.peaks,dspi.meterChannelCount,
@@ -14407,7 +14453,7 @@ float analogPeakTargetDb()
   const bool paged=directCoreUsable();
   if (analogVuInput ? (analogPeakSampleValid&&analogVuInputPair().clipping)
             : paged ? (!displayedVolumeMuted()&&analogPeakSampleValid&&
-                DspiProtocol::coreOutputPair(directPagedProfile,directPagedStatus).clipping)
+                (directPagedClip.active(millis())&(3u<<directPagedProfile.channels.inputs)))
             : outputClipActive()) return 5.0f;
 
   if (!(paged||dspi.connected) || (!analogVuInput&&(paged?displayedVolumeMuted():dspi.muted)) || !analogPeakSampleValid) {
@@ -14700,7 +14746,8 @@ void drawLevelBars()
     const bool muted = !homeMeterInput && displayedVolumeMuted();
     drawGradientBar(x,y1,muted?0:(int16_t)meterLeftActive,muted?0:(int16_t)meterLeftTrail,fullW,h);
     drawGradientBar(x,y2,muted?0:(int16_t)meterRightActive,muted?0:(int16_t)meterRightTrail,fullW,h);
-    if (!muted && pair.clipping) {
+    if (!muted && (homeMeterInput ? pair.clipping :
+        (directPagedClip.active(millis())&(3u<<directPagedProfile.channels.inputs)))) {
       canvas->setCursor(295,216);
       canvas->setTextColor(uiClip());
       canvas->print("OVR");
@@ -14715,6 +14762,29 @@ void drawLevelBars()
     canvas->setTextColor(uiClip());
     canvas->print("OVR");
   }
+}
+
+static void refreshHomeMeterStrip()
+{
+  const bool paged=directCoreUsable();
+  const bool muted=paged&&!homeMeterInput&&displayedVolumeMuted();
+  const bool clip=!muted&&(paged
+      ? (homeMeterInput ? analogVuInputPair().clipping :
+         bool(directPagedClip.active(millis())&(3u<<directPagedProfile.channels.inputs)))
+      : (homeMeterInput ? analogPeakSampleValid&&analogVuInputPair().clipping : outputClipActive()));
+  const uint16_t key[]={
+      uint16_t(muted?0:meterLeftActive),uint16_t(muted?0:meterLeftTrail),
+      uint16_t(muted?0:meterRightActive),uint16_t(muted?0:meterRightTrail),
+      uint16_t(clip),uiMainText(),uiWarning(),uiClip(),uiVolumeMeterColour(),
+      uint16_t(!retroTheme.enabled&&volumeMeterPaletteIndex==PALETTE_CYAN)};
+  static uint16_t previous[sizeof(key)/sizeof(key[0])]={};
+  if(homeMeterStripValid&&!memcmp(key,previous,sizeof key))return;
+  if(!canvas->getFramebuffer())return;
+  canvas->fillRect(0,210,UI_W,22,C_BLACK);
+  drawLevelBars();
+  flushCanvasRegionLocked(0,210,UI_W,22);
+  memcpy(previous,key,sizeof key);
+  homeMeterStripValid=true;
 }
 
 void drawFontCentredGlow(const FontDef &font, int16_t y, const String &text)
@@ -15397,7 +15467,7 @@ void beginHighlightedPresetSave()
     stopMediaPlayback("preset save hold");
     if (mediaPlayerPoc.active() || mediaTrackTransitionActive() ||
         mediaRouteRestorePending || !networkMediaGuardQuiet()) {
-      showToast("Music stop failed");
+      showToast(pendingMediaStopReason?"Stopping music - retry":"Music stop failed");
       drawMenu();
       return;
     }
@@ -16497,7 +16567,7 @@ void drawStatusScreen()
   drawFontCentredGlowColour(FontMedium, rowY, remote,
                             bleConnected ? uiAccent() : uiDimText());
   rowY += 31;
-  drawFontCentredGlow(FontMedium, rowY, "v1.6.0");
+  drawFontCentredGlow(FontMedium, rowY, "v1.6.1");
   if (mediaPlayerPoc.mounted()) {
     rowY += 31;
     drawFontCentredGlowColour(FontMedium, rowY, "SD card mounted", uiAccent());
@@ -17128,6 +17198,10 @@ void applyEdit()
         !mediaTrackTransitionActive() && !mediaRouteRestorePending && networkMediaGuardQuiet();
 
     if (!mediaStopped) {
+      if (pendingMediaStopReason) {
+        showToast("Stopping music - retry");
+        return; // Keep the edited value; OK can be pressed again after the drain.
+      }
       ok = false;
       failureText = "Music stop failed";
       Serial.println(
@@ -21943,7 +22017,7 @@ void serviceWifiTransfer()
 void printHelp()
 {
   Serial.println();
-  Serial.println("DSPi ESP32 Control Panel v1.6.0");
+  Serial.println("DSPi ESP32 Control Panel v1.6.1");
   Serial.println("Media build: native 44.1/48 kHz + Wi-Fi Music Transfer + verified 30 MHz shared SD path");
   Serial.println("u/d = navigate (volume on home), </> = left/right");
   Serial.println("+/- = User Volume");
@@ -22607,29 +22681,30 @@ void serviceVisibleMeters(bool mediaActive)
   lastMeterAt = millis();
 
   if(paged){
-    static uint32_t lastGood=0;
     uint8_t bytes[39]{};
     const uint8_t size=directPagedProfile.meterBytes();
-    if(readDirectCoreValue(0x0910,size,bytes)&&
+    bool fresh=directPagedMeterAt && uint32_t(millis()-directPagedMeterAt)<=18;
+    if(!fresh && readDirectCoreValue(0x0910,size,bytes)&&
        DspiProtocol::mergePagedMeters(directPagedProfile,bytes,size,directPagedStatus)){
-      lastGood=millis();analogPeakSampleValid=true;
+      directPagedMeterAt=millis();
+      directPagedClip.observe(directPagedStatus.clipFlags,directPagedMeterAt);
+      fresh=true;
+    }
+    if(fresh){
+      analogPeakSampleValid=true;
       const auto pair=homeMeterInput ? analogVuInputPair() :
           DspiProtocol::coreOutputPair(directPagedProfile,directPagedStatus);
       if(homeMeterInput || !displayedVolumeMuted())
         updateMeterBallistics(peakToMeterWidth(pair.left,266.0f),peakToMeterWidth(pair.right,266.0f));
       else updateMeterBallistics(0.0f,0.0f);
-    }else if(lastGood&&uint32_t(millis()-lastGood)<650)return;
+    }else if(directPagedMeterAt&&uint32_t(millis()-directPagedMeterAt)<650)return;
     else{
       analogPeakSampleValid=false;
       memset(directPagedStatus.peaks,0,sizeof(directPagedStatus.peaks));directPagedStatus.clipFlags=0;
       updateMeterBallistics(0.0f,0.0f);
     }
     if(analogVisible) analogNeedleTargetDb=analogPeakTargetDb();
-    else{
-      canvas->fillRect(0,210,UI_W,22,C_BLACK);
-      drawLevelBars();
-      flushCanvasRegionLocked(0,210,UI_W,22);
-    }
+    else refreshHomeMeterStrip();
     return;
   }
   float leftWidth = 0.0f;
@@ -22667,9 +22742,7 @@ void serviceVisibleMeters(bool mediaActive)
   } else if (mediaActive) {
     // The SD decoder and LCD share SPI. Refresh only the 22-pixel meter strip
     // during Media playback instead of sending a full 320x240 frame at 18 Hz.
-    canvas->fillRect(0, 210, UI_W, 22, C_BLACK);
-    drawLevelBars();
-    flushCanvasRegionLocked(0, 210, UI_W, 22);
+    refreshHomeMeterStrip();
   } else {
     drawHome();
   }
@@ -22693,6 +22766,7 @@ void loop()
   serviceDeferredPreferences();
   mediaPlayerPoc.serviceStopCleanup();
   serviceNetworkPanel();
+  if(pendingMediaStopReason)stopMediaPlayback(pendingMediaStopReason);
   serviceMediaTrackTransition();
   serviceMediaSeek();
   serviceMediaPlayback();

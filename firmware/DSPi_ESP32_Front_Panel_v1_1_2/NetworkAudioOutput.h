@@ -14,8 +14,5 @@ public:
  virtual OutputSnapshot snapshot()const=0;
  virtual bool pause(bool)=0;
  virtual bool sourceMatches()const=0;
- virtual bool setVolume(uint8_t)=0;
- virtual bool setMute(bool)=0;
- virtual void volume(float& db,bool& muted)const=0;
 };
 }

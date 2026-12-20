@@ -277,7 +277,7 @@ void serviceLinkPanel(){using namespace LinkPanel;
     if(!setupPreparing){stopMediaPlayback("Link network setup");setupPreparing=true;}
     const bool decoderQuiet=mediaPlayerPoc.serviceStopCleanup()&&mediaPlayerPoc.playbackState()==MediaPlaybackState::Stopped&&!mediaPlayerPoc.seeking()&&!mediaTrackTransitionActive();
     const bool artworkQuiet=!__atomic_load_n(&mediaArtworkWorkerBusy,__ATOMIC_ACQUIRE)&&!mediaArtworkRequestPending&&!mediaArtworkJobSubmitted;
-    if(decoderQuiet&&artworkQuiet&&!mediaRoute.captured&&!mediaRouteRestorePending&&!jobs){
+    if(decoderQuiet&&artworkQuiet&&networkMediaGuardQuiet()&&!mediaRoute.captured&&!mediaRouteRestorePending&&!jobs){
       setupRequested=false;if(!DspiLink::beginWifiSetup(networkWantsShareSetup())){networkSetupFinished(false);showToast("Setup could not open");enterPage(PAGE_LINK_NETWORK);}else{setupWasActive=true;drawMenu();}
     }
   }
@@ -285,7 +285,7 @@ void serviceLinkPanel(){using namespace LinkPanel;
     if(!preparationStarted){stopMediaPlayback("DSPi Link entry");preparationStarted=true;}
     const bool decoderQuiet=mediaPlayerPoc.serviceStopCleanup()&&mediaPlayerPoc.playbackState()==MediaPlaybackState::Stopped&&!mediaPlayerPoc.seeking()&&!mediaTrackTransitionActive();
     const bool artworkQuiet=!__atomic_load_n(&mediaArtworkWorkerBusy,__ATOMIC_ACQUIRE)&&!mediaArtworkRequestPending&&!mediaArtworkJobSubmitted;
-    if(mode.prepared(decoderQuiet,artworkQuiet,!mediaRoute.captured&&!mediaRouteRestorePending,!jobs)){
+    if(mode.prepared(decoderQuiet,artworkQuiet,!mediaRoute.captured&&!mediaRouteRestorePending,!jobs&&networkMediaGuardQuiet())){
       dspiInvalidateDirectIdentity();
       // The worker still requires the full V38 identity/topology handshake
       // before advertising a paged DSPi or forwarding its allowed commands.

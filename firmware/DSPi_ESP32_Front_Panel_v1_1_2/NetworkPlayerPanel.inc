@@ -13,8 +13,6 @@ struct Services {
  static void detachSd(){cancelMediaTrackTransition();cancelMediaArtworkRequest(true);mediaTerminalFinalizePending=false;mediaRouteRestorePending=false;mediaRouteRestoreRetryAt=0;mediaQueueCount=0;mediaQueueIndex=-1;mediaCurrentPath[0]=0;mediaPlaybackSuspended=false;}
  static bool sourceMatches(){return mediaRoute.paged ? mediaRoute.active&&(!directCoreUsable()||(!strcmp(mediaRoute.pagedSerial,directPagedStatus.serial)&&directPagedStatus.source==uint8_t(MEDIA_DSPI_SPDIF_SOURCE))) : dspi.connected&&dspi.source==MEDIA_DSPI_SPDIF_SOURCE;}
  static bool storageQuiet(){return !__atomic_load_n(&mediaArtworkWorkerBusy,__ATOMIC_ACQUIRE);}
- static bool writeVolume(uint8_t){return false;}static bool writeMute(bool){return false;}
- static void volume(float& db,bool& muted){db=PanelHomeVolume::level(homeVolumeDisplay,true,dspi.volumeDb,dspi.masterVolumeDb);muted=PanelHomeVolume::muted(homeVolumeDisplay,true,dspi.muted,dspi.masterVolumeDb);}
 };
 struct Radio {
  bool begin(const char* ssid,const char* password,const char* host){return PanelWifi::beginStation(PanelWifi::Owner::Network,ssid,password,host);}
@@ -25,11 +23,14 @@ struct Radio {
 struct SdRequest{int index=-1,direction=0;bool wrap=false,skip=false,automatic=false,preserve=false;};
 struct State {
  PanelNetworkOutput<MediaPlayerPoC,Services> output;SmbLibrary::AudioJob audio;SmbPlayer::Coordinator<SmbLibrary::AudioJob> core;Radio radio;
- SmbLibrary::Settings settings;SmbLibrary::Browser browser;SmbLibrary::Navigation nav;SmbLibrary::BrowseResponse* page=nullptr;
+ SmbLibrary::Settings settings;SmbLibrary::Browser browser;SmbLibrary::Navigation nav;
+ SmbLibrary::BrowseResponse *page=nullptr,*cachedPage=nullptr;
+ uint32_t pageAt=0,cachedPageAt=0;
  SmbLibrary::Artwork artwork;uint16_t* artPixels=nullptr;std::string artFolder,queueFolder,queueAfter,queueTrack;
- uint32_t artShare=0,artRevision=0,artGeneration=0,artChangedAt=0;bool artAttempted=false;
+ uint32_t artShare=0,artRevision=0,artGeneration=0,artChangedAt=0,artRetryAt=0;
+ uint8_t artAdmissionFailures=0;bool artAttempted=false;
  NetworkResources resources;NetworkPlayback::BackgroundGate background;NetworkMenus::Handover handover;uint32_t handoverToken=0,generation=0,queueGeneration=0,queueJobGeneration=0;
- bool started=false,failed=false,closing=false,online=false,setupReturn=false,wantBrowse=false,queuePending=false,queueWanted=false;
+ bool started=false,failed=false,closing=false,guardDraining=false,online=false,setupReturn=false,wantBrowse=false,queuePending=false,queueWanted=false;
  bool settingsOkay=false;unsigned selected=0,restoreRow=1;uint32_t startedAt=0,redrawAt=0;
  Exclusive confirmAction=Exclusive::None;
  uint8_t observedSource=uint8_t(dspi.source);MenuPage returnPage=PAGE_MUSIC_ROOT;SdRequest sd;char lastError[96]={0};
@@ -60,12 +61,13 @@ static bool saveRecoveryPreferences(){
 static State* get(){if(!state){void* p=heap_caps_malloc(sizeof(State),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);if(p)state=new(p)State;}return state;}
 static String text(const char* value){return LinkPanel::displayText(value?value:"");}
 static void refresh(){if(uiView==VIEW_MENU&&networkOwnsPage(menuPage)&&!editActive)drawMenu();}
-static bool ready(){return state&&state->started&&!state->closing&&state->core.active()&&state->radio.connected();}
+static bool ready(){return state&&state->started&&!state->closing&&!state->guardDraining&&state->core.active()&&state->radio.connected();}
 static const SmbLibrary::Share* currentShare(){if(!state)return nullptr;const auto& track=state->core.current();for(const auto& s:state->settings.shares)if(s.id==track.share&&s.revision==track.revision)return &s;return nullptr;}
 static unsigned shareCount(){unsigned n=0;if(state)for(const auto& s:state->settings.shares)if(s.id)++n;return n;}
 static unsigned slotAt(unsigned row){for(unsigned i=0;i<SmbLibrary::kShares;++i)if(state->settings.shares[i].id){if(!row)return i;--row;}return SmbLibrary::kShares;}
 static void clearPage(){if(state){SmbLibrary::Browser::freeResponse(state->page);state->page=nullptr;}}
-static void stop(){if(!state)return;state->closing=true;state->core.leave();state->browser.cancel();state->artwork.cancel();++state->generation;state->wantBrowse=false;state->queueWanted=false;}
+static void clearCachedPage(){if(state){SmbLibrary::Browser::freeResponse(state->cachedPage);state->cachedPage=nullptr;}}
+static void stop(){if(!state)return;state->closing=true;state->core.leave();state->browser.cancel();state->artwork.cancel();++state->generation;state->wantBrowse=false;state->queueWanted=false;clearCachedPage();}
 static void ask(Exclusive action){auto* s=get();if(!s){showToast("Network memory unavailable");return;}if(s->handover.draining()||s->closing){showToast("Stopping Network...");return;}s->confirmAction=action;s->returnPage=networkOwnsPage(menuPage)?menuPage:PAGE_MUSIC_ROOT;s->handoverToken=s->handover.ask(action);enterPage(PAGE_NETWORK_CONFIRM);}
 static void openShareSetup(){auto* s=get();if(!s)return;s->setupReturn=true;LinkPanel::openSetup();}
 static bool open(){
@@ -83,7 +85,23 @@ static bool open(){
  }
  enterPage(PAGE_NETWORK_SERVERS);return true;
 }
-static void requestBrowse(){auto& s=*state;s.browser.cancel();++s.generation;s.wantBrowse=true;s.restoreRow=1;clearPage();mediaBrowserTopRow=0;resetMediaMarquee();}
+static bool browseMatches(const SmbLibrary::BrowseResponse& page,const State& s) {
+ const auto& share=s.settings.shares[s.selected];
+ return page.share==share.id&&page.revision==share.revision&&
+        !strcmp(page.path,s.nav.path())&&!strcmp(page.after,s.nav.after());
+}
+static void requestBrowse(bool adjacent=false,unsigned row=1){
+ auto& s=*state;s.browser.cancel();++s.generation;s.wantBrowse=true;s.restoreRow=row;
+ mediaBrowserTopRow=0;resetMediaMarquee();
+ if(adjacent&&s.cachedPage&&uint32_t(millis()-s.cachedPageAt)<10000&&browseMatches(*s.cachedPage,s)){
+  std::swap(s.page,s.cachedPage);std::swap(s.pageAt,s.cachedPageAt);
+  s.wantBrowse=false;s.restoreRow=1;menuIndex=std::min<unsigned>(row,s.page->page.count);
+ }else{
+  clearCachedPage();
+  if(adjacent){s.cachedPage=s.page;s.cachedPageAt=s.pageAt;s.page=nullptr;}
+  else clearPage();
+ }
+}
 static SmbPlayer::Track track(const SmbLibrary::Entry& e,const char* parent,const SmbLibrary::Share& share){SmbPlayer::Track t;char path[SmbLibrary::kPath+1];if(!SmbLibrary::join(parent,e.name,path))return t;t.share=share.id;t.revision=share.revision;t.path=path;t.title=e.name;const char* slash=strrchr(parent,'/');t.album=slash?slash+1:parent;return t;}
 static std::string folderOf(const std::string& path){const auto at=path.rfind('/');return at==std::string::npos?std::string():path.substr(0,at);}
 static std::string nameOf(const std::string& path){const auto at=path.rfind('/');return at==std::string::npos?path:path.substr(at+1);}
@@ -116,11 +134,16 @@ static bool queueResponseCurrent(const SmbLibrary::BrowseResponse& r){auto& s=*s
  if(!current&&!s.closing&&!t.path.empty()&&s.core.queued().path.empty())s.queueWanted=true;
  return current;
 }
+static void resetArtAdmission(State& s){s.artAttempted=false;s.artAdmissionFailures=0;s.artRetryAt=0;}
 static void serviceArt(uint32_t now){auto& s=*state;const auto& t=s.core.current();const auto folder=folderOf(t.path);
- if(folder!=s.artFolder||t.share!=s.artShare||t.revision!=s.artRevision){s.artFolder=folder;s.artShare=t.share;s.artRevision=t.revision;++s.artGeneration;s.artwork.cancel();free(s.artPixels);s.artPixels=nullptr;s.artChangedAt=now;s.artAttempted=false;}
+ if(folder!=s.artFolder||t.share!=s.artShare||t.revision!=s.artRevision){s.artFolder=folder;s.artShare=t.share;s.artRevision=t.revision;++s.artGeneration;s.artwork.cancel();free(s.artPixels);s.artPixels=nullptr;s.artChangedAt=now;resetArtAdmission(s);}
  uint32_t generation=0;auto* pixels=s.artwork.take(generation);if(pixels){if(generation==s.artGeneration&&!s.closing){free(s.artPixels);s.artPixels=pixels;}else free(pixels);}
- if(!s.core.ownsAudio()||s.artAttempted||!s.artwork.stopped()||uint32_t(now-s.artChangedAt)<1500||!bufferHealthy())return;
- if(const auto* share=currentShare()){s.artAttempted=true;s.artwork.start(*share,s.artFolder.c_str(),s.artGeneration,t.path.c_str());}
+ if(!ready()||!s.core.ownsAudio()||s.artAttempted||!s.artwork.stopped()||
+    uint32_t(now-s.artChangedAt)<1500||(s.artAdmissionFailures&&int32_t(now-s.artRetryAt)<0)||!bufferHealthy())return;
+ if(const auto* share=currentShare()){
+  if(s.artwork.start(*share,s.artFolder.c_str(),s.artGeneration,t.path.c_str()))s.artAttempted=true;
+  else{++s.artAdmissionFailures;s.artAttempted=s.artAdmissionFailures>=3;s.artRetryAt=now+800;}
+ }
 }
 }
 bool networkOwnsPage(MenuPage p){return p==PAGE_MUSIC_ROOT||p==PAGE_NETWORK_SERVERS||p==PAGE_NETWORK_BROWSER||p==PAGE_NETWORK_CONFIRM||p==PAGE_WIFI_SIGNAL;}
@@ -141,7 +164,7 @@ bool networkMoveMenu(int direction){using namespace NetworkPanel;
  if(!state||!state->page||state->wantBrowse||(state->browser.busy()&&!state->queuePending))return false;
  const auto& page=state->page->page;const auto move=SmbLibrary::scroll(menuIndex,page.count,direction,state->nav.hasPrevious(),page.more);
  if(move.page){bool okay=move.page<0?state->nav.previous():state->nav.next(page.entries[page.count-1].name);
-  if(okay){requestBrowse();state->restoreRow=move.row;}else showToast("Browse memory unavailable");
+  if(okay)requestBrowse(true,move.row);else showToast("Browse memory unavailable");
  }else menuIndex=move.row;
  rememberedMenuIndex[menuPage]=menuIndex;requestMediaBrowserNavigationRedraw(move.page!=0);return true;
 }
@@ -154,7 +177,7 @@ void networkBrowserContext(const char*& path,uint32_t& first,uint32_t& total){us
 }
 bool networkOwnsAudio(){return NetworkPanel::state&&NetworkPanel::state->core.ownsAudio();}
 bool networkIsArmed(){return NetworkPanel::state&&NetworkPanel::state->started;}
-bool networkHasTrack(){return NetworkPanel::state&&NetworkPanel::state->core.active()&&!NetworkPanel::state->core.current().path.empty();}
+bool networkHasTrack(){return NetworkPanel::state&&!NetworkPanel::state->guardDraining&&NetworkPanel::state->core.active()&&!NetworkPanel::state->core.current().path.empty();}
 bool networkUsesNowPlaying(){return NetworkMenus::usesNowPlaying(networkOwnsAudio(),networkHasTrack(),mediaPlayerPoc.active());}
 bool networkWantsShareSetup(){return NetworkPanel::state&&NetworkPanel::state->setupReturn;}
 String networkPageTitle(MenuPage p){return p==PAGE_MUSIC_ROOT?"Music Library":p==PAGE_NETWORK_CONFIRM?(NetworkPanel::state&&NetworkPanel::state->confirmAction==NetworkMenus::Exclusive::Sd?"Restart for SD?":"Stop Network?"):p==PAGE_NETWORK_BROWSER?"Network Folder":"Network Music";}
@@ -176,7 +199,7 @@ bool networkSelect(){using namespace NetworkPanel;if(!networkOwnsPage(menuPage)|
  if(!state)return true;if(state->wantBrowse||(state->browser.busy()&&!state->queuePending)){if(menuIndex==1)networkBack();return true;}if(!state->page){if(!menuIndex)requestBrowse();else networkBack();refresh();return true;}
  const auto& page=state->page->page;
  if(!menuIndex||menuIndex>page.count){networkBack();return true;}
- const auto e=page.entries[menuIndex-1];if(e.directory){if(state->nav.push(e.name,menuIndex))requestBrowse();else showToast("Folder limit reached");refresh();}else{auto t=track(e,state->nav.path(),state->settings.shares[state->selected]);if(state->core.play(t,state->settings.shares[state->selected].connection,millis()))transitionToMediaNowPlaying();else showToast("Network unavailable");}return true;
+ const auto e=page.entries[menuIndex-1];if(e.directory){if(state->nav.push(e.name,menuIndex))requestBrowse();else showToast("Folder limit reached");refresh();}else{auto t=track(e,state->nav.path(),state->settings.shares[state->selected]);if(ready()&&state->core.play(t,state->settings.shares[state->selected].connection,millis()))transitionToMediaNowPlaying();else showToast("Network unavailable");}return true;
 }
 bool networkBack(){using namespace NetworkPanel;if(uiView==VIEW_MEDIA_NOW_PLAYING&&networkUsesNowPlaying()){enterPage(state&&state->page?PAGE_NETWORK_BROWSER:PAGE_MUSIC_ROOT);return true;}if(uiView!=VIEW_MENU||editActive)return false;if(menuPage==PAGE_WIFI_SIGNAL){enterPage(PAGE_WIFI);return true;}if(menuPage==PAGE_MEDIA&&!mediaBrowserDepth){enterPage(PAGE_MUSIC_ROOT);return true;}if(!networkOwnsPage(menuPage))return false;pendingNetwork=false;if(state){if(!state->handover.cancelPending())return true;if(menuPage==PAGE_NETWORK_BROWSER){unsigned row=0;if(state->nav.pop(row)){requestBrowse();state->restoreRow=row;refresh();return true;}state->browser.cancel();state->wantBrowse=false;++state->generation;}}enterPage(menuPage==PAGE_MUSIC_ROOT?PAGE_MAIN:menuPage==PAGE_NETWORK_BROWSER?PAGE_NETWORK_SERVERS:PAGE_MUSIC_ROOT);return true;}
 void networkCancelPending(){NetworkPanel::pendingNetwork=false;if(NetworkPanel::state){NetworkPanel::state->handover.cancelPending();NetworkPanel::state->setupReturn=false;}}
@@ -190,18 +213,16 @@ bool networkMediaGuardQuiet(){using namespace NetworkPanel;
 }
 bool networkStopForMediaGuard(){using namespace NetworkPanel;
  if(!state)return true;auto& s=*state;
- // Notify the owner before stopping its shared lower-level output. Keep the
- // station and cached cover, but never leave a live decoder marked Playing.
- s.core.stopPlayback();s.browser.cancel();s.artwork.cancel();s.wantBrowse=false;s.queueWanted=false;
- const uint32_t started=millis();
- do{
-  s.core.service(millis(),false);
-  if(s.browser.stopped()){SmbLibrary::Browser::freeResponse(s.browser.take());s.queuePending=false;}
-  uint32_t generation=0;free(s.artwork.take(generation));
-  if(networkMediaGuardQuiet()){if(!s.artPixels)s.artAttempted=false;return true;}
-  delay(2);
- }while(uint32_t(millis()-started)<5000);
- return false; // Flash admission must remain closed if a callback is still live.
+ // Signal cancellation once. The normal loop drains workers; flash writes
+ // and the low-level route restore stay blocked until all owners are quiet.
+ if(!s.guardDraining){
+  s.guardDraining=true;s.core.stopPlayback();s.browser.cancel();s.artwork.cancel();
+  ++s.generation;s.wantBrowse=false;s.queueWanted=false;
+ }
+ if(!networkMediaGuardQuiet())return false;
+ s.guardDraining=false;
+ if(!s.artPixels)resetArtAdmission(s);
+ return true;
 }
 bool networkTogglePlayback(){return networkHasTrack()&&NetworkPanel::state->core.toggle(millis());}
 bool networkSkip(int direction){if(!networkHasTrack())return false;auto& c=NetworkPanel::state->core;if(direction<0)return c.previous(millis());if(c.next(millis()))return true;showToast("No next track ready");return false;}
@@ -245,12 +266,12 @@ void serviceNetworkPanel(){using namespace NetworkPanel;const uint32_t now=milli
   CoexistenceDiagnostics::observeNetwork(sample,now);
  }
  if(s.started&&uint8_t(dspi.source)!=s.observedSource&&dspi.source!=MEDIA_DSPI_SPDIF_SOURCE)stopMediaForInputChange("network input change");s.observedSource=uint8_t(dspi.source);
- if(s.started){s.radio.service(now);s.online=s.radio.connected();s.core.online(s.online);if(s.online)s.startedAt=now;else if(uint32_t(now-s.startedAt)>=30000&&!s.closing){s.failed=true;stop();showToast("WiFi unavailable");}}
+ if(s.started){s.radio.service(now);s.online=s.radio.connected();s.core.online(s.online);if(s.online)s.startedAt=now;else{clearCachedPage();s.pageAt=now-10000;if(uint32_t(now-s.startedAt)>=30000&&!s.closing){s.failed=true;stop();showToast("WiFi unavailable");}}}
  serviceBackgroundTransition(now);
  s.core.service(now,(!s.queuePending||s.browser.stopped())&&s.artwork.stopped());
  serviceBackgroundTransition(now); // Natural next-track advance can change generation in service().
- if(auto* response=s.browser.take()){const bool queued=s.queuePending;s.queuePending=false;const bool currentQueue=!queued||queueResponseCurrent(*response);
-  if(!s.closing&&response->okay&&response->generation==s.generation&&currentQueue){if(queued){if(response->share==s.core.current().share&&response->revision==s.core.current().revision&&s.queueTrack==s.core.current().path){bool found=false;for(unsigned i=0;i<response->page.count;++i)if(!response->page.entries[i].directory){if(const auto* share=currentShare())found=s.core.setNext(track(response->page.entries[i],response->path,*share));break;}if(!found&&response->page.more&&response->page.count){s.queueAfter=response->page.entries[response->page.count-1].name;s.queueWanted=true;}}}else if(response->share==s.settings.shares[s.selected].id&&!strcmp(response->path,s.nav.path())&&!strcmp(response->after,s.nav.after())){clearPage();s.page=response;response=nullptr;menuIndex=std::min<unsigned>(s.restoreRow,s.page->page.count);s.restoreRow=1;}}
+ if(auto* response=s.browser.take()){const bool queued=s.queuePending;s.queuePending=false;const bool currentQueue=!s.guardDraining&&(!queued||queueResponseCurrent(*response));
+  if(!s.closing&&response->okay&&response->generation==s.generation&&currentQueue){if(queued){if(response->share==s.core.current().share&&response->revision==s.core.current().revision&&s.queueTrack==s.core.current().path){bool found=false;for(unsigned i=0;i<response->page.count;++i)if(!response->page.entries[i].directory){if(const auto* share=currentShare())found=s.core.setNext(track(response->page.entries[i],response->path,*share));break;}if(!found&&response->page.more&&response->page.count){s.queueAfter=response->page.entries[response->page.count-1].name;s.queueWanted=true;}}}else if(browseMatches(*response,s)){clearPage();s.page=response;s.pageAt=now;response=nullptr;menuIndex=std::min<unsigned>(s.restoreRow,s.page->page.count);s.restoreRow=1;}}
   else if(!s.closing&&!queued&&response->generation==s.generation&&!response->cancelled)showToast("Share unavailable");SmbLibrary::Browser::freeResponse(response);refresh();}
  if(s.wantBrowse&&ready()&&!s.browser.busy()){s.wantBrowse=false;const auto& share=s.settings.shares[s.selected];if(s.browser.browse(share,s.nav.path(),s.nav.after(),++s.generation))s.queuePending=false;else showToast("Share busy");refresh();}
  serviceBackgroundPressure();serviceQueue();serviceArt(now);

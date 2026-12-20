@@ -40,8 +40,8 @@ bool Artwork::start(const Share& share,const char* folder,uint32_t generation,co
 }
 void Artwork::run(void* argument){auto& t=*static_cast<Task*>(argument);
  auto load=[&](Client& client,uint64_t offset,size_t size)->uint16_t*{
-  if(t.cancel||!size||size>NetworkArtwork::MaximumJpeg)return nullptr;
-  auto* bytes=static_cast<uint8_t*>(allocate(size));if(!bytes)return nullptr;size_t at=0;
+  if(t.cancel||!size||size>NetworkArtwork::MaximumJpeg){client.close();return nullptr;}
+  auto* bytes=static_cast<uint8_t*>(allocate(size));if(!bytes){client.close();return nullptr;}size_t at=0;
   while(at<size&&!t.cancel){const size_t wanted=std::min<size_t>(32768,size-at);auto n=client.readAt(offset+at,bytes+at,wanted);if(n<=0||size_t(n)>wanted)break;at+=n;idle();}
   client.close();auto* pixels=static_cast<uint16_t*>(allocate(112*112*2));
   if(!(pixels&&at==size&&!t.cancel&&decodeNetworkArtwork(bytes,size,pixels,t.cancel))){free(pixels);pixels=nullptr;}free(bytes);return pixels;
@@ -57,8 +57,11 @@ void Artwork::run(void* argument){auto& t=*static_cast<Task*>(argument);
    NetworkArtwork::Location location;if(NetworkArtwork::locate(read,identity.size,location))t.pixels=load(client,location.offset,location.length);
   }
  }
+ Client client(t.cancel);
  for(const char* name:{"cover.jpg","folder.jpg","front.jpg","Cover.jpg","Folder.jpg","Front.jpg","cover.jpeg","Cover.jpeg"}){
-  if(t.cancel||t.pixels)break;Client client(t.cancel);if(!client.connect(t.share.connection))break;char path[kPath+1];Identity identity;if(!join(t.folder,name,path)||!client.open(path,identity))continue;
+  if(t.cancel||t.pixels)break;
+  if(!client.connected()&&!client.connect(t.share.connection))break;
+  char path[kPath+1];Identity identity;if(!join(t.folder,name,path)||!client.open(path,identity))continue;
   t.pixels=load(client,0,identity.size);
  }
  memset(&t.share,0,sizeof t.share);t.done.store(true,std::memory_order_release);

@@ -45,7 +45,7 @@ DspiTxnResult dspiGetResult(uint8_t req,uint16_t slot,uint16_t length,uint8_t*ou
 }
 bool syncSuccess=true;
 bool syncCurrentState(bool){dspi.activePreset=nativeWire.active;dspi.occupiedPresets=nativeWire.occupied;PanelRuntime::model.roles.left=8;return syncSuccess;}
-void redrawCurrentView(){}
+bool runDirectCoreWrite(const DspiProtocol::CoreWrite&,unsigned){CHECK(false);return false;}
 SOURCE_CHANGE
 LEGACY_SAVE
 LEGACY_COMPLETION

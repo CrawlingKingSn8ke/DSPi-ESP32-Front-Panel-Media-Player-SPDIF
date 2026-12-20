@@ -1225,7 +1225,7 @@ void servicePanelControls(){using namespace PanelRuntime;
   if(control.busy()){control.service();if(!control.busy())controlFinished();if(visible)drawMenu();return;}
   if(copyService()||linkService()||hardwareService()||nameService()||groupService()||sumService()||presetService()){if(visible)drawMenu();return;}
   if(!paged&&serialKnown&&!editActive){
-    const bool serviced=sourceNames.service(millis(),!mediaPlayerPoc.active()&&!mediaRouteRestorePending,exchange,nullptr);
+    const bool serviced=sourceNames.service(millis(),!mediaPlayerPoc.active()&&!mediaRouteRestorePending&&networkMediaGuardQuiet(),exchange,nullptr);
     if(sourceNames.takeChanged())sourceNameRedraw=true;
     const auto result=sourceNames.takeResult();
     if(result!=SourceNames::Result::None&&sourceNameReturnAllowed){

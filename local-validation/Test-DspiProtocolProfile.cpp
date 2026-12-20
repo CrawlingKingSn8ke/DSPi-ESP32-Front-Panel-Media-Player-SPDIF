@@ -321,12 +321,13 @@ int main() {
   // A load that was accepted but never selected the requested slot must not
   // restore listening gain or unmute, nor send the load a second time.
   std::vector<int> actions;
-  auto runPreset = [&](uint8_t observed) {
-    return guardedPresetLoad(2,-24,false,
+  auto runPreset = [&](uint8_t observed, bool perPreset=false, float presetDb=-36) {
+    return guardedPresetLoad(2,-24,false,perPreset,
       [&](float db){actions.push_back(int(db));return true;},
       [&](bool mute){actions.push_back(mute?101:100);return true;},
       [&](uint8_t slot){actions.push_back(200+slot);return true;},
       [&](uint8_t slot){return slot==observed;},
+      [&](float &db){db=presetDb;return true;},
       [&](){actions.push_back(300);return true;});
   };
   CHECK(!runPreset(1));
@@ -334,6 +335,21 @@ int main() {
   actions.clear();
   CHECK(runPreset(2));
   CHECK((actions==std::vector<int>{-60,101,202,-60,101,300,-24,100}));
+  actions.clear();
+  CHECK(runPreset(2,true));
+  CHECK((actions==std::vector<int>{-60,101,202,101,-60,300,-36,100}));
+  actions.clear();
+  CHECK(!runPreset(2,true,NAN));
+  CHECK((actions==std::vector<int>{-60,101,202,101}));
+  ClipHold clips;
+  clips.observe(1u,100);
+  CHECK(clips.active(399)==1u);
+  clips.observe(3u,1500);
+  CHECK(clips.active(2200)==2u);
+  CHECK(clips.active(3500)==0u);
+  clips.observe(0u,3550);
+  clips.observe(1u,3600);
+  CHECK(clips.active(3601)==1u);
   const uint8_t newName[32]="Evening";
   CHECK(pagedPresetWriteAllowed({false,0x13,2,0x0200,8},newName));
   CHECK(!pagedPresetWriteAllowed({false,0x13,10,0x0200,8},newName));

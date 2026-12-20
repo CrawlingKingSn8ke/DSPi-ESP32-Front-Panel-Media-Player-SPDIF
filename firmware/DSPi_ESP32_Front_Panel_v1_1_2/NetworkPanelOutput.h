@@ -36,8 +36,5 @@ public:
   return media_.togglePause();
  }
  bool sourceMatches()const override{return Services::sourceMatches();}
- bool setVolume(uint8_t p)override{return Services::writeVolume(p);}
- bool setMute(bool value)override{return Services::writeMute(value);}
- void volume(float& db,bool& muted)const override{Services::volume(db,muted);}
 private:Media& media_;
 };

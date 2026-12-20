@@ -25,6 +25,7 @@ public:
  bool open(const char* path,Identity&);
  int readAt(uint64_t offset,uint8_t* bytes,size_t count)override;
  void close();
+ bool connected()const{return context_!=nullptr;}
  const char* error()const{return error_;}
  ReadStatistics readStatistics()const{return {readCalls_.load(),readMaxUs_.load(),readBytes_.load(),readUs_.load(),readPollUs_.load(),readServiceUs_.load(),readPollCalls_.load(),readPollTimeouts_.load(),readServiceMaxUs_.load(),readErrors_.load(),readOver100ms_.load(),readOver250ms_.load(),readOver500ms_.load()};}
 private:

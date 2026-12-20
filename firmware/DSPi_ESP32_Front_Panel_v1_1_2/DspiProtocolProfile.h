@@ -436,16 +436,41 @@ inline bool coreWriteAllowed(const Profile &profile, const CoreWrite &w) {
   return makeCoreVolumeWrite(id==0x0550,coreVolumeReply(w.bytes),checked);
 }
 
-template<class Master,class Mute,class Send,class Confirm,class Verify>
-bool guardedPresetLoad(uint8_t slot,float originalMaster,bool originalMute,Master master,Mute mute,
-                       Send send,Confirm confirm,Verify verify) {
+template<class Master,class Mute,class Send,class Confirm,class ReadMaster,class Verify>
+bool guardedPresetLoad(uint8_t slot,float originalMaster,bool originalMute,bool perPreset,
+                       Master master,Mute mute,Send send,Confirm confirm,ReadMaster readMaster,Verify verify) {
   if(slot>=10 || !(originalMaster>=-128.0f && originalMaster<=0))return false;
   const float guard=originalMaster < -60.0f ? originalMaster : -60.0f;
   if(!master(guard)||!mute(true))return false;
   if(!send(slot)||!confirm(slot))return false;
-  if(!master(guard)||!mute(true)||!verify())return false;
-  return master(originalMaster)&&mute(originalMute);
+  float target=originalMaster;
+  if(perPreset){
+    if(!mute(true)||!readMaster(target)||!(target>=-128 && target<=0))return false;
+    if(!master(target<guard?target:guard))return false;
+  } else if(!master(guard)||!mute(true))return false;
+  return verify()&&master(target)&&mute(originalMute);
 }
+
+// Pico clip flags are sticky. A local two-second indication must not clear
+// flags belonging to another client, nor re-arm from the same sticky bit.
+class ClipHold {
+public:
+  void observe(uint32_t mask,uint32_t now) {
+    const uint16_t edges=uint16_t(mask)&~seen_;
+    seen_=uint16_t(mask);
+    valid_=active(now)|edges;
+    for(unsigned i=0;i<16;++i)if(edges&(1u<<i))at_[i]=now;
+  }
+  uint16_t active(uint32_t now) const {
+    uint16_t active=valid_;
+    for(unsigned i=0;i<16;++i)
+      if((active&(1u<<i))&&uint32_t(now-at_[i])>=2000)active&=~(1u<<i);
+    return active;
+  }
+private:
+  uint32_t at_[16]{};
+  uint16_t seen_=0,valid_=0;
+};
 
 inline bool coreWriteMatches(const CoreWrite &w, const uint8_t *data, size_t n) {
   if (!data || n!=w.request.length || (n!=1 && n!=4)) return false;
