@@ -24,6 +24,13 @@
 #define PAGED_MEAS_LEVELS 0x0910u
 #define PAGED_V38_BYTES 5920u
 #define PAGED_V38_VERSION 38u
+#define PAGED_V42_BYTES 5692u
+#define PAGED_V42_VERSION 42u
+
+static uint16_t paged_bulk_bytes(uint8_t wire_version)
+{
+    return wire_version == PAGED_V42_VERSION ? PAGED_V42_BYTES : PAGED_V38_BYTES;
+}
 
 /* The v2 notification packet (notification_protocol_v2_spec.md). */
 #define PACKET_VERSION_2 2
@@ -204,7 +211,8 @@ static void device_found(hub_t *hub,const dspi_identity_t *identity,uint32_t bau
     if (major) {
         device->inputs = identity->platform[0] ? 8 : 2;
         device->channels = (uint8_t)(device->inputs + identity->platform[3]);
-        device->wire_version = PAGED_V38_VERSION;
+        /* Transport has already verified the matching bulk header. */
+        device->wire_version = identity->platform[6] == 0 ? PAGED_V42_VERSION : PAGED_V38_VERSION;
         device->header_known = true;
         if (board_name && board_name[0]) snprintf(device->name,sizeof(device->name),"%.32s",board_name);
         else snprintf(device->name,sizeof(device->name),"DSPi %.4s",identity->serial+12);
@@ -404,7 +412,7 @@ static void start_snapshot_read(hub_t *hub)
             .is_get = true,
             .request = hub->device.protocol_major ? (uint8_t)PAGED_STORE_ALL_PARAMS : REQ_GET_ALL_PARAMS,
             .index = hub->device.protocol_major ? (PAGED_STORE_ALL_PARAMS & 0xff00u) : 0,
-            .length = hub->device.protocol_major ? PAGED_V38_BYTES : 0};
+            .length = hub->device.protocol_major ? paged_bulk_bytes(hub->device.wire_version) : 0};
         snapshot->read_tag = hub_submit_own(hub, HUB_WORK_SNAPSHOT_BULK, &bulk_read, true, NULL);
     }
     if (snapshot->read_tag == 0) {
@@ -534,10 +542,11 @@ static bool paged_snapshot_shape(const hub_device_t *device,hub_work_kind_t kind
     if (!reply->payload) return false;
     const uint8_t *b=reply->payload;
     if (kind==HUB_WORK_SNAPSHOT_BULK) {
-        return reply->length==PAGED_V38_BYTES && b[0]==PAGED_V38_VERSION &&
+        const uint16_t expected=paged_bulk_bytes(device->wire_version);
+        return reply->length==expected && b[0]==device->wire_version &&
             b[1]==device->identity.platform[0] && b[2]==device->channels &&
             b[3]==device->identity.platform[3] && b[4]==device->inputs && b[5]==12 &&
-            (uint16_t)(b[6]|(uint16_t)b[7]<<8)==PAGED_V38_BYTES;
+            (uint16_t)(b[6]|(uint16_t)b[7]<<8)==expected;
     }
     return reply->length==(uint16_t)(2*device->channels+7) &&
         b[reply->length-1]<=device->inputs;

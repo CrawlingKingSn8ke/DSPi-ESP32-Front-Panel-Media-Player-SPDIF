@@ -23,7 +23,7 @@ class String {
 };
 inline String operator+(const char *a,const String &b){return String(a)+b;}
 enum MenuPage{PAGE_MAIN,PAGE_INPUT,PAGE_MEDIA,PAGE_PRESET,PAGE_LOUDNESS,PAGE_CROSSFEED,PAGE_LEVELLER,PAGE_PSYBASS,PAGE_BLUETOOTH,PAGE_SYSTEM,PAGE_MEDIA_SETTINGS,PAGE_SCREEN_SETTINGS,PAGE_IDLE_SCREEN,PAGE_SPECTRUM,PAGE_SPECTRUM_COLOURS,PAGE_THEME,PAGE_SUB_SYNTH,PAGE_SUB_SELECT,PAGE_SUB_OUTPUTS,PAGE_TUBE,PAGE_TUBE_OUTPUTS,PAGE_LIMITER,PAGE_LIMITER_OUTPUT,PAGE_FEATURES,
-  PAGE_SPEAKERS,PAGE_SPEAKER_SETUP,PAGE_SPEAKER_GROUPS,PAGE_SPEAKER_MEMBERS,PAGE_OUTPUTS,PAGE_OUTPUT,PAGE_ROUTING,PAGE_ROUTE,PAGE_SUM,PAGE_SOURCE_PAIR,PAGE_EQUALISER,PAGE_EQ_INPUTS,PAGE_EQ_OUTPUTS,PAGE_EQ_TARGET,PAGE_EQ_BANDS,PAGE_EQ_BAND,PAGE_CROSSOVER,PAGE_XO_BAND,PAGE_PRESET_TOOLS,PAGE_PRESET_DESTINATION,PAGE_PRESET_PREVIEW,PAGE_STARTING_POINT,PAGE_INPUT_NAMES,PAGE_INPUT_NAME,PAGE_HARDWARE,PAGE_HARDWARE_OUTPUTS,PAGE_HARDWARE_PAIR,PAGE_PDM,PAGE_SPDIF_INPUTS,PAGE_SPDIF_INPUT,PAGE_I2S_INPUT,PAGE_I2S_DATA,PAGE_I2S_CLOCKS,PAGE_MASTER_CLOCK,PAGE_ADAT,PAGE_PANEL_CONFIRM,PAGE_PANEL_NAME,PAGE_PANEL_NUMBER,PAGE_COPY_DESTINATION,PAGE_COPY_PREVIEW,PAGE_COUNT};
+  PAGE_SPEAKERS,PAGE_SPEAKER_SETUP,PAGE_SPEAKER_GROUPS,PAGE_SPEAKER_MEMBERS,PAGE_OUTPUTS,PAGE_OUTPUT,PAGE_ROUTING,PAGE_ROUTE,PAGE_SUM,PAGE_SOURCE_PAIR,PAGE_EQUALISER,PAGE_EQ_INPUTS,PAGE_EQ_OUTPUTS,PAGE_EQ_TARGET,PAGE_EQ_BANDS,PAGE_EQ_BAND,PAGE_CROSSOVER,PAGE_XO_BAND,PAGE_PRESET_TOOLS,PAGE_PRESET_DESTINATION,PAGE_PRESET_PREVIEW,PAGE_STARTING_POINT,PAGE_INPUT_NAMES,PAGE_INPUT_NAME,PAGE_HARDWARE,PAGE_HARDWARE_OUTPUTS,PAGE_HARDWARE_PAIR,PAGE_PDM,PAGE_SPDIF_INPUTS,PAGE_SPDIF_INPUT,PAGE_I2S_INPUT,PAGE_I2S_DATA,PAGE_I2S_CLOCKS,PAGE_MASTER_CLOCK,PAGE_ADAT,PAGE_PANEL_CONFIRM,PAGE_PANEL_NAME,PAGE_PANEL_NUMBER,PAGE_COPY_DESTINATION,PAGE_COPY_PREVIEW,PAGE_CHANNEL_LINKS,PAGE_CHANNEL_LINK_EDIT,PAGE_COUNT};
 #include "../firmware/DSPi_ESP32_Front_Panel_v1_1_2/PanelControlRuntime.h"
 enum InputSource:uint8_t{SRC_USB,SRC_OPTICAL,SRC_I2S,SRC_ADAT,SRC_OPTICAL2,SRC_OPTICAL3,SRC_OPTICAL4,SRC_MAX=SRC_OPTICAL4};
 enum {VIEW_HOME,VIEW_MENU,VIEW_EDIT,VIEW_BLE};
@@ -34,6 +34,21 @@ DspiProtocol::PresetDirectory directPresetDirectory;
 uint32_t directPagedWorkerGeneration=0;
 uint8_t directInputMask=1;
 bool directCoreUsable(){return directPagedStatus.valid;}
+bool simulatedFinal=false;
+uint8_t simulatedLinks[12][24]{};
+unsigned simulatedLinkWrites=0;
+bool nativeOutputLinksAvailable(){return simulatedFinal&&directCoreUsable();}
+bool nativeOutputLinkRead(uint16_t id,uint16_t address,uint8_t *data,uint8_t length){
+  if(!nativeOutputLinksAvailable())return false;
+  if(id==0x0e10&&address<12&&length==24){memcpy(data,simulatedLinks[address],24);return true;}
+  if(id==0x0520&&address<8&&length==1){*data=1;return true;}
+  if(id==0x0214&&address==0&&length==1){*data=directPagedStatus.activePreset;return true;}
+  return false;
+}
+bool nativeOutputLinkWrite(uint8_t slot,const uint8_t *data){
+  if(!nativeOutputLinksAvailable()||slot>=12)return false;
+  ++simulatedLinkWrites;memcpy(simulatedLinks[slot],data,24);return true;
+}
 void invalidateDirectPresetDirectory(){directPresetDirectory.valid=false;}
 static unsigned pagedPresetEdits=0;
 static const char *editDirectPagedPreset(uint8_t,bool,bool,const char*,bool){++pagedPresetEdits;return "Preset updated";}
@@ -220,6 +235,26 @@ int main(){
   dspi.connected=false;pass();nativeWire.platform=0;nativeWire.failPlatform=nativeWire.failRta=true;dspi.connected=true;enterPage(PAGE_OUTPUTS);passes(10);CHECK(!PanelRuntime::model.map.writable&&!PanelRuntime::control.map.writable);CHECK(!PanelRuntime::evidence.countsConfirmed);
   dspi.connected=false;pass();nativeWire.failPlatform=nativeWire.failRta=false;dspi.connected=true;enterPage(PAGE_ADAT);passes(10);CHECK(PanelRuntime::model.map.inputs==2&&PanelRuntime::model.map.outputs==5);before=nativeWire.calls.size();select(0);CHECK(!editActive);passes(4);for(unsigned i=before;i<nativeWire.calls.size();++i)CHECK(nativeWire.calls[i].get);
   for(const auto &f:nativeWire.calls){CHECK(f.req!=0xa0&&f.req!=0xa1&&f.req!=0x53&&f.req!=0x91);if(!f.get||f.req==0x90||f.req==0x7c)CHECK(!f.replay);}
+  simulatedFinal=true;directPagedStatus.valid=true;directPagedStatus.activePreset=2;
+  strcpy(directPagedStatus.serial,"0123456789ABCDEF");
+  PanelRuntime::model.map={8,8,4,true};
+  enterPage(PAGE_OUTPUTS);
+  CHECK(panelMenuName(PAGE_OUTPUTS,10)=="Channel Links");
+  select(10);CHECK(menuPage==PAGE_CHANNEL_LINKS);
+  select(0);CHECK(menuPage==PAGE_CHANNEL_LINK_EDIT);
+  select(4);CHECK(panelMenuValue(menuPage,4)=="Keep Difference");
+  select(7);CHECK(simulatedLinkWrites==0);
+  select(7);CHECK(simulatedLinkWrites==1&&menuPage==PAGE_CHANNEL_LINKS);
+  CHECK(simulatedLinks[0][1]==3&&simulatedLinks[0][2]==7&&simulatedLinks[0][3]==4);
+  CHECK(panelBack()&&menuPage==PAGE_OUTPUTS);
+  PanelRuntime::model.output=2;enterPage(PAGE_OUTPUT);
+  select(7);select(0);select(5);select(3);
+  CHECK(lastToast=="Linked output - copy blocked" && PanelRuntime::copyJob.stage==0);
+  enterPage(PAGE_OUTPUTS);select(10);
+  select(0);CHECK(menuPage==PAGE_CHANNEL_LINK_EDIT);
+  select(8);CHECK(simulatedLinkWrites==1);
+  select(8);CHECK(simulatedLinkWrites==2&&simulatedLinks[0][1]==0);
+  CHECK(panelBack()&&menuPage==PAGE_OUTPUTS);
   printf("PanelRuntime: %u checks passed\n",checks);
   return 0;
 }

@@ -6,7 +6,7 @@ extern "C" {
 
 namespace DspiProtocol {
 enum class Probe : uint8_t { NotReady, LegacyCandidate, Paged, Unsupported };
-enum class Layout : uint8_t { Unknown, V38 };
+enum class Layout : uint8_t { Unknown, V38, V42 };
 
 // Only call for a CRC-checked GET reply associated with the discovery request.
 // LegacyCandidate is not permission to write; legacy identity still needs validation.
@@ -21,6 +21,10 @@ inline Probe classifyProbe(uint8_t status, const uint8_t *data, size_t len) {
 struct Profile {
   Layout layout = Layout::Unknown;
   PanelControls::ChannelMap channels{};
+  bool paged() const {return layout==Layout::V38||layout==Layout::V42;}
+  uint16_t bulkBytes() const {return layout==Layout::V38?5920:layout==Layout::V42?5692:0;}
+  uint8_t directoryBytes() const {return layout==Layout::V38?7:layout==Layout::V42?5:0;}
+  uint8_t lastSource() const {return layout==Layout::V42?9:7;}
   uint8_t meterBytes() const {
     return layout == Layout::Unknown ? 0 : uint8_t(2 * (channels.inputs + channels.outputs) + 7);
   }
@@ -28,21 +32,29 @@ struct Profile {
 
 // Compare independent SYS.PLATFORM and STORE.ALL_PARAMS header evidence.
 // This identifies topology, not individual command capabilities or transport rights.
-inline Profile beta3Profile(const uint8_t *platform, size_t platformLen,
-                            const uint8_t *header, size_t headerLen) {
+inline Profile identifyPagedProfile(const uint8_t *platform, size_t platformLen,
+                                    const uint8_t *header, size_t headerLen) {
   if (!platform || platformLen != 7 || !header || headerLen < 16) return {};
   const uint8_t chip = platform[0];
-  if (chip > 1 || header[1] != chip || header[0] != 38 || header[5] != 12 ||
-      (uint16_t(header[6]) | uint16_t(header[7]) << 8) != 5920) return {};
+  const Layout layout=header[0]==38?Layout::V38:header[0]==42?Layout::V42:Layout::Unknown;
+  Profile result{layout,{}};
+  if (!result.paged() || chip > 1 || header[1] != chip || header[5] != 12 ||
+      (uint16_t(header[6]) | uint16_t(header[7]) << 8) != result.bulkBytes()) return {};
+  const bool final117=platform[1]==1&&platform[4]==1&&platform[5]==7&&platform[6]==0;
+  if((layout==Layout::V42)!=final117)return {};
   const uint8_t inputs = chip ? 8 : 2;
   const uint8_t outputs = chip ? 8 : 4;
   if (platform[3] != outputs || header[2] != inputs + outputs ||
       header[3] != outputs || header[4] != inputs) return {};
-  Profile result;
-  result.layout = Layout::V38;
   // Capability checks must turn on write access separately.
   result.channels = {inputs, outputs, uint8_t(outputs / 2), false};
   return result;
+}
+
+inline Profile beta3Profile(const uint8_t *platform, size_t platformLen,
+                            const uint8_t *header, size_t headerLen) {
+  const auto profile=identifyPagedProfile(platform,platformLen,header,headerLen);
+  return profile.layout==Layout::V38?profile:Profile{};
 }
 
 struct WireRequest {
@@ -50,6 +62,40 @@ struct WireRequest {
   uint8_t opcode;
   uint16_t address, index, length;
 };
+
+inline bool finalLinkEntryShape(const Profile &profile,const WireRequest &r){
+  return profile.layout==Layout::V42&&r.index==0x0e00&&r.opcode==0x10&&r.address<12&&r.length==24;
+}
+
+// Revision-dependent constraints. Call in addition to (not instead of) the
+// Link role policy, request ownership checks, and command-specific validators.
+inline bool bridgeLayoutAllows(const Profile &profile,const WireRequest &r) {
+  if(!profile.paged() || ((r.index&0xff)!=0&&(r.index&0xff)!=2))return false;
+  const auto id=uint16_t((r.index&0xff00)|r.opcode);
+  if(id==0x0240)return !r.address&&(r.get?r.length<=profile.bulkBytes():r.length==profile.bulkBytes());
+  if(profile.layout!=Layout::V42)
+    return id!=0x0217&&id!=0x0218&&id!=0x0313&&id!=0x0d49&&
+        id!=0x0d58&&id!=0x0d59&&id!=0x0d5a&&id!=0x0d5b&&
+        !(r.get&&id==0x0221)&&(id<0x0e00||id>=0xf000);
+  switch(id){
+    case 0x0215:return r.get&&!r.address&&r.length==5;
+    case 0x0217:return r.get&&!r.address&&r.length==2;
+    case 0x0218:return r.get&&!r.address&&r.length==1;
+    case 0x0220:return r.get&&!r.address&&r.length==2;
+    case 0x0221:return r.get&&!r.address&&r.length==16;
+    case 0x0230:case 0x0552:case 0x0553:case 0x0d43:case 0x0d55:return false;
+    case 0x0313:return r.get&&!r.address&&r.length==4;
+    case 0x0551:return r.get&&!r.address&&r.length==5;
+    case 0x0a10:return r.get&&!r.address&&r.length==51;
+    case 0x0a13:return r.get&&!r.address&&r.length==12;
+    case 0x0d44:return r.get&&!r.address&&r.length==156;
+    case 0x0d49:return r.get&&!r.address&&r.length==16;
+    case 0x0d59:case 0x0d5a:return r.get&&!r.address&&r.length==4;
+    case 0x0e10:return r.address<12&&r.length==24;
+    case 0x0e11:case 0x0e20:case 0x0e21:return false;
+    default:return id<0x0e00;
+  }
+}
 
 inline constexpr uint16_t CoreIds[] = {0x0121,0x0140,0x0310,0x0550,0x0560,0x0561,0x0214,0x0312,0x0910};
 inline constexpr uint8_t CoreLengths[] = {16,16,1,4,4,1,1,32,0};
@@ -94,10 +140,12 @@ class CommandGate {
   }
 
   bool acceptPagedProfile(const Profile &profile) {
-    if (state_ != State::PagedPending || profile.layout != Layout::V38 ||
+    if (state_ != State::PagedPending || !profile.paged() ||
         !((profile.channels.inputs == 8 && profile.channels.outputs == 8) ||
           (profile.channels.inputs == 2 && profile.channels.outputs == 4))) return false;
     meterBytes_ = profile.meterBytes();
+    outputCount_ = profile.channels.outputs;
+    layout_ = profile.layout;
     state_ = State::PagedReadOnly;
     return true;
   }
@@ -118,16 +166,24 @@ class CommandGate {
       case State::Legacy: return id < 0x0100;
       case State::PagedReadOnly:
         if (!request.get || iface != 0) return false;
-        if (id == 0x0312) return request.address<=7 && request.length==32;
+        if (layout_==Layout::V42 && id==0x0e10)return request.address<12&&request.length==24;
+        if (layout_==Layout::V42 && id==0x0520)return request.address<outputCount_&&request.length==1;
+        if (id == 0x0312) return request.address<=(layout_==Layout::V42?9:7) && request.length==32;
         if (id == 0x0213) return request.address<10 && request.length==32;
         if (request.address) return false;
-        if (id == 0x0215) return request.length==7;
+        if (id == 0x0215) return request.length==(layout_==Layout::V42?5:7);
+        if (layout_==Layout::V42) {
+          if (id == 0x0218) return request.length==1;
+          if (id == 0x0221) return request.length==16;
+          if (id == 0x0313) return request.length==4;
+          if (id == 0x0d49) return request.length==16;
+        }
         if (id == 0x0320 || id == 0x0328) return request.length == 16;
         if (id == 0x0324) return request.length == 7;
         if (id == 0x0334 || id == 0x0340) return request.length == 1;
-        if (id == 0x0d55) return request.length == 4;
-        if (id == 0x0551) return request.length == 1;
-        if (id == 0x0553) return request.length == 4;
+        if (id == 0x0d55) return layout_==Layout::V38 && request.length==4;
+        if (id == 0x0551) return layout_==Layout::V38 && request.length==1;
+        if (id == 0x0553) return layout_==Layout::V38 && request.length==4;
         for (size_t i = 0; i < sizeof(CoreLengths); ++i)
           if (id == CoreIds[i]) return request.length == coreLength(i, meterBytes_);
         return false;
@@ -138,9 +194,11 @@ class CommandGate {
   enum class State : uint8_t { Unknown, LegacyPending, Legacy, PagedPending, PagedReadOnly, Unsupported };
   State state_ = State::Unknown;
   uint8_t meterBytes_ = 0;
+  uint8_t outputCount_ = 0;
+  Layout layout_ = Layout::Unknown;
 };
 
-enum class DiscoveryResult : uint8_t { NotReady, Legacy, PagedV38, Unsupported };
+enum class DiscoveryResult : uint8_t { NotReady, Legacy, PagedV38, PagedV42, Unsupported };
 struct DiscoveryReply {
   uint8_t status = 0;
   uint16_t length = 0;
@@ -149,9 +207,10 @@ struct DiscoveryReply {
 
 // Exchange must consume a complete, matched, CRC-valid GET reply and copy at
 // most 16 payload bytes. Initiating discovery revokes the previous mode.
-// V38 detection is deliberately read-only until the rest of the port is ready.
+// A caller must opt into V42 after its transport and write rules are ready.
 template<class Exchange>
-DiscoveryResult discover(CommandGate &gate, Exchange exchange, Profile *identified = nullptr) {
+DiscoveryResult discover(CommandGate &gate, Exchange exchange, Profile *identified = nullptr,
+                         bool allowFinal = false) {
   if (identified) *identified = {};
   gate.invalidate();
   DiscoveryReply reply{};
@@ -167,10 +226,14 @@ DiscoveryResult discover(CommandGate &gate, Exchange exchange, Profile *identifi
     reply = {};
     if (exchange({true, 0x20, 0, 0x0100, 7}, platform) && !platform.status && platform.length == 7 &&
         exchange({true, 0x40, 0, 0x0200, 16}, reply) && !reply.status && reply.length == 16) {
-      const auto profile = beta3Profile(platform.data, platform.length, reply.data, reply.length);
+      const auto profile = identifyPagedProfile(platform.data, platform.length, reply.data, reply.length);
+      if(profile.layout==Layout::V42&&!allowFinal){
+        gate.invalidate();
+        return DiscoveryResult::Unsupported;
+      }
       if (gate.acceptPagedProfile(profile)) {
         if (identified) *identified = profile;
-        return DiscoveryResult::PagedV38;
+        return profile.layout==Layout::V42?DiscoveryResult::PagedV42:DiscoveryResult::PagedV38;
       }
     }
   }
@@ -224,9 +287,13 @@ inline PresetSaveEvidence pagedPresetSaveEvidence(uint8_t slot,uint8_t activeBef
 // so a save/delete by Console cannot pair unrelated names with a new mask.
 class PresetDirectorySweep {
  public:
+  void reset(const Profile &profile) {
+    resetSweep();
+    directoryLength_=profile.layout==Layout::V42?5:7;
+  }
   WireRequest request() const {
     return slot_<10 ? WireRequest{true,0x13,slot_,0x0200,32}
-                    : WireRequest{true,0x15,0,0x0200,7};
+                    : WireRequest{true,0x15,0,0x0200,directoryLength_};
   }
   bool accept(const uint8_t* bytes,size_t n,PresetDirectory& out) {
     if(!bytes || n!=request().length) return false;
@@ -237,15 +304,15 @@ class PresetDirectorySweep {
       return true;
     }
     if(checking_) {
-      if(memcmp(header_,bytes,7)){*this={};return false;}
+      if(memcmp(header_,bytes,directoryLength_)){resetSweep();return false;}
       pending_.valid=true;
       out=pending_;
-      *this={};
+      resetSweep();
       return true;
     }
     const uint16_t mask=uint16_t(bytes[0]|uint16_t(bytes[1])<<8);
     if((mask&~0x03ffu) || (bytes[4]>=10 && bytes[4]!=0xff))return false;
-    memcpy(header_,bytes,7);
+    memcpy(header_,bytes,directoryLength_);
     pending_.mask=mask;
     pending_.active=bytes[4];
     checking_=true;
@@ -253,8 +320,10 @@ class PresetDirectorySweep {
     return true;
   }
  private:
+  void resetSweep(){slot_=10;checking_=false;pending_={};}
   void nextSlot(uint8_t slot){while(slot<10&&!(pending_.mask&(1u<<slot)))++slot;slot_=slot;}
   uint8_t slot_=10,header_[7]{};
+  uint8_t directoryLength_=7;
   bool checking_=false;
   PresetDirectory pending_{};
 };
@@ -383,10 +452,19 @@ inline bool coreRestoreMediaSource(const char *captured,const char *live,uint8_t
   return owns && source==expected && expected<=1 && captured && *captured && live && !strcmp(captured,live);
 }
 
-inline uint8_t coreNextSource(uint8_t current,int direction,uint8_t available) {
-  if(current>7 || !direction) return current;
-  for(unsigned n=1;n<=8;++n) {
-    const uint8_t candidate=(current+(direction>0?n:8u-n))&7u;
+struct SourceOptions {uint16_t valid=0,selectable=0;};
+inline bool decodeFinalSourceOptions(const uint8_t *data,size_t n,SourceOptions &out) {
+  if(!data||n!=4)return false;
+  const uint16_t valid=uint16_t(data[0]|uint16_t(data[1])<<8);
+  const uint16_t selectable=uint16_t(data[2]|uint16_t(data[3])<<8);
+  if((valid&~0x03ffu)||(selectable&~valid)||!(selectable&1u))return false;
+  out={valid,selectable};return true;
+}
+inline uint8_t coreNextSource(uint8_t current,int direction,uint16_t available,uint8_t last=7) {
+  if(current>last || last>9 || !direction) return current;
+  const unsigned count=last+1;
+  for(unsigned n=1;n<=count;++n) {
+    const uint8_t candidate=(current+(direction>0?n:count-n))%count;
     if(available & (1u<<candidate)) return candidate;
   }
   return current;
@@ -421,16 +499,18 @@ inline float coreVolumeReply(const uint8_t *bytes) {
 
 inline bool coreWriteAllowed(const Profile &profile, const CoreWrite &w) {
   const auto &r=w.request;
-  if (profile.layout != Layout::V38 || r.get || (r.index & 0xff)) return false;
+  if (!profile.paged() || r.get || (r.index & 0xff)) return false;
   const auto id=r.index|r.opcode;
   if (id==0x0211) return r.address<10 && r.length==0;
   if (r.address) return false;
   // Master Volume Save is a zero-payload action, separate from the live SET.
-  if (id==0x0552) return r.length==0;
-  if (id==0x0310) return r.length==1 && w.bytes[0]<=7 &&
+  if (id==0x0552) return profile.layout==Layout::V38 && r.length==0;
+  // V42 explicit save is called only by the front panel's guarded direct-UART editor.
+  if (id==0x0222) return profile.layout==Layout::V42 && r.length==0;
+  if (id==0x0310) return r.length==1 && w.bytes[0]<=profile.lastSource() &&
       (w.bytes[0]!=3 || profile.channels.inputs==8);
   if (id==0x0561) return r.length==1 && w.bytes[0]<=1;
-  if (id==0x0551) return r.length==1 && w.bytes[0]<=1;
+  if (id==0x0551) return profile.layout==Layout::V38 && r.length==1 && w.bytes[0]<=1;
   if ((id!=0x0550 && id!=0x0560) || r.length!=4) return false;
   CoreWrite checked{};
   return makeCoreVolumeWrite(id==0x0550,coreVolumeReply(w.bytes),checked);
@@ -449,6 +529,24 @@ bool guardedPresetLoad(uint8_t slot,float originalMaster,bool originalMute,bool 
     if(!master(target<guard?target:guard))return false;
   } else if(!master(guard)||!mute(true))return false;
   return verify()&&master(target)&&mute(originalMute);
+}
+
+// Final autosaves device settings. Never stage a temporary master gain as
+// the guard: it could be saved while Console has configured save on silence.
+// Call only for an occupied slot, and restore mute only after verified load.
+template<class Mute,class Send,class Confirm,class ReadDestination>
+bool guardedFinalPresetLoad(uint8_t slot,float originalMaster,bool originalMute,
+                            Mute mute,Send send,Confirm confirm,ReadDestination readDestination) {
+  if(slot>=10 || !(originalMaster>=-128.0f&&originalMaster<=0))return false;
+  if(!mute(true)||!send(slot)||!confirm(slot)||!mute(true))return false;
+  uint8_t recall=0xff;float master=1;
+  if(!readDestination(recall,master)||(recall&~0x0fu)||!(master>=-128.0f&&master<=0))return false;
+  if(!(recall&4) && !(master-originalMaster>=-0.008f&&master-originalMaster<=0.008f))
+    return false;
+  if(originalMute)return true;
+  if(mute(false))return true;
+  mute(true);
+  return false;
 }
 
 // Pico clip flags are sticky. A local two-second indication must not clear
@@ -491,7 +589,20 @@ bool verifyCoreWrite(const Profile &p, const CoreWrite &w, unsigned attempts, Se
   return false; // At no point is a SET replayed.
 }
 
-enum class MasterLimitResult : uint8_t { Saved, Unavailable, MuteUnconfirmed, SaveUnconfirmed, RestoreFailed };
+enum class MasterLimitResult : uint8_t { Saved, Unavailable, MuteUnconfirmed, SaveUnconfirmed, RestoreFailed,
+                                         Applied, Pending, WaitingForSilence, AutosaveFailed };
+inline uint32_t saveStatusWord(const uint8_t *p){
+  return uint32_t(p[0])|uint32_t(p[1])<<8|uint32_t(p[2])<<16|uint32_t(p[3])<<24;
+}
+inline MasterLimitResult finalLimitSaveState(const uint8_t *p,size_t n,uint32_t savesBefore,
+                                           bool observedMasterPending=false) {
+  if(!p||n!=16)return MasterLimitResult::Applied;
+  const bool masterPending=(saveStatusWord(p+8)&(1u<<6))!=0; // REC_MASTER_VOLUME
+  if(masterPending&&(p[0]&0x20)&&p[2])return MasterLimitResult::AutosaveFailed;
+  if(masterPending)return p[3]==0xff?MasterLimitResult::WaitingForSilence:MasterLimitResult::Pending;
+  if(observedMasterPending&&saveStatusWord(p+4)!=savesBefore&&!p[2])return MasterLimitResult::Saved;
+  return MasterLimitResult::Applied;
+}
 
 template<class Read,class Set,class Save,class Wait>
 MasterLimitResult applyPagedMasterLimit(float db,Read read,Set set,Save save,Wait wait) {
@@ -524,7 +635,7 @@ MasterLimitResult applyPagedMasterLimit(float db,Read read,Set set,Save save,Wai
 
 inline bool mergePagedMeters(const Profile &profile,const uint8_t *data,size_t length,CoreStatus &out){
   const size_t channels=size_t(profile.channels.inputs)+profile.channels.outputs;
-  if(profile.layout!=Layout::V38||!data||!channels||channels>16||
+  if(!profile.paged()||!data||!channels||channels>16||
      length!=channels*2+7||data[length-1]>profile.channels.inputs)return false;
   const size_t offset=channels*2;
   for(size_t i=0;i<channels;++i)out.peaks[i]=uint16_t(data[2*i]|(uint16_t(data[2*i+1])<<8));
@@ -543,7 +654,8 @@ class CoreReadSweep {
             uint16_t(id & 0xff00),coreLength(step_,profile.meterBytes())};
   }
 
-  bool mergeVerifiedLevel(uint8_t field,const uint8_t *data,size_t length,CoreStatus &live) {
+  bool mergeVerifiedLevel(uint8_t field,const uint8_t *data,size_t length,CoreStatus &live,
+                          uint8_t lastSource=7) {
     if(!data) return false;
     if(field==FeedbackPreset){
       if(length!=1||(data[0]>=10&&data[0]!=0xff))return false;
@@ -552,7 +664,7 @@ class CoreReadSweep {
       return true;
     }
     if(field==FeedbackSource){
-      if(length!=1||data[0]>7)return false;
+      if(length!=1||data[0]>lastSource)return false;
       if(live.source!=data[0]){
         if(step_>2){pending_={};step_=0;}
         live.source=data[0];
@@ -582,7 +694,7 @@ class CoreReadSweep {
 
   bool accept(const Profile &profile, const uint8_t *data, size_t length, CoreStatus &out) {
     const size_t channels = size_t(profile.channels.inputs) + profile.channels.outputs;
-    if (profile.layout != Layout::V38 || !channels || channels > 16 || !data ||
+    if (!profile.paged() || !channels || channels > 16 || !data ||
         length != request(profile).length) return false;
     switch (step_) {
       case 0:
@@ -597,7 +709,7 @@ class CoreReadSweep {
         pending_.rate = u32(data + 4);
         break;
       case 2:
-        if (data[0] > 7) return false;
+        if (data[0] > profile.lastSource()) return false;
         pending_.source = data[0];
         break;
       case 3:

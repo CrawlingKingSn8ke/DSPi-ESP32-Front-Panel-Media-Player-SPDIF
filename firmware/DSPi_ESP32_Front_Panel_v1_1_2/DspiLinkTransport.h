@@ -6,6 +6,7 @@ extern "C" {
 class HardwareSerial;
 namespace DspiLink {
 struct PagedIdentity {
+  uint8_t wireLayout=38;
   char serial[17]{};
   char board_name[33]{};
   uint8_t platform[7]{};

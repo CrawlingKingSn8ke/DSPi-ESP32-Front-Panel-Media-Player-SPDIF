@@ -83,7 +83,7 @@ DspiProtocol::DiscoveryResult probeDevice(dspi_link_t &link,DspiProtocol::Profil
     out.status=reply.status;out.length=reply.length;
     if(reply.length)memcpy(out.data,reply.payload,reply.length);
     return true;
-  },&profile);
+  },&profile,true);
 }
 bool readPagedExact(dspi_link_t &link,uint16_t id,uint8_t *out,uint16_t length){
   const dspi_request_t request={true,uint8_t(id),0,uint16_t(id&0xff00),length,nullptr};
@@ -93,8 +93,9 @@ bool readPagedExact(dspi_link_t &link,uint16_t id,uint8_t *out,uint16_t length){
   return true;
 }
 bool readPagedIdentity(dspi_link_t& link,const DspiProtocol::Profile& profile,PagedIdentity& identity){
-  if(profile.layout!=DspiProtocol::Layout::V38)return false;
+  if(!profile.paged())return false;
   PagedIdentity next{};
+  next.wireLayout=profile.layout==DspiProtocol::Layout::V42?42:38;
   uint8_t serial[16],name[32],status[8],config[8];
   if(!readPagedExact(link,0x0121,serial,sizeof(serial))||
      !readPagedExact(link,0x0120,next.platform,sizeof(next.platform))||
@@ -103,7 +104,8 @@ bool readPagedIdentity(dspi_link_t& link,const DspiProtocol::Profile& profile,Pa
      !readPagedExact(link,0x0124,name,sizeof(name)))return false;
   const auto p=next.platform;
   if(p[0]!=(profile.channels.inputs==8?1:0)||p[1]!=1||p[3]!=profile.channels.outputs||
-     p[4]!=1||p[5]!=7||p[2]!=0x17||status[1]!=1||config[0]!=1||config[3]>1)return false;
+     p[4]!=1||p[5]!=7||p[2]!=0x17||status[1]!=1||config[0]!=1||config[3]>1||
+     (profile.layout==DspiProtocol::Layout::V42)!=(p[6]==0))return false;
   for(size_t i=0;i<sizeof(serial);++i){
     const uint8_t c=serial[i];
     if(!((c>='0'&&c<='9')||(c>='A'&&c<='F')||(c>='a'&&c<='f')))return false;
@@ -128,7 +130,7 @@ ProbeResult verifyProbe(dspi_link_t &link,DspiProtocol::DiscoveryResult result,
   ProbeResult found{};
   if(result==DspiProtocol::DiscoveryResult::Legacy)
     found.legacy=dspi_link_read_identity(&link,&found.legacyIdentity);
-  else if(result==DspiProtocol::DiscoveryResult::PagedV38){
+  else if(result==DspiProtocol::DiscoveryResult::PagedV38 || result==DspiProtocol::DiscoveryResult::PagedV42){
     found.paged=readPagedIdentity(link,profile,found.pagedIdentity);
     if(found.paged)found.profile=profile;
   }
@@ -284,6 +286,7 @@ LinkAdmission submit(const TransportRequest& request,LinkTicket& ticket){
   if(paged!=state->status.pagedIdentityKnown){unlock();return LinkAdmission::Invalid;}
   if(paged){
     const DspiProtocol::WireRequest wire{r.is_get,r.request,r.value,r.index,r.length};
+    if(!DspiProtocol::bridgeLayoutAllows(state->pagedProfile,wire)){unlock();return LinkAdmission::Invalid;}
     bool allowed=false;
     if(r.is_get)
       allowed=link_policy_class(id,true)==LINK_CLASS_READ && id!=0x0241 && id!=0x0926 &&
@@ -294,7 +297,9 @@ LinkAdmission submit(const TransportRequest& request,LinkTicket& ticket){
       DspiProtocol::CoreWrite w{{false,r.request,r.value,uint16_t(r.index&0xff00),r.length},{}};
       if(r.length)memcpy(w.bytes,r.payload,r.length);
       allowed=link_policy_class(id,false)==LINK_CLASS_CONTROL&&DspiProtocol::coreWriteAllowed(state->pagedProfile,w);
-    }else allowed=link_policy_class(id,false)==LINK_CLASS_CONTROL&&
+    }else if(id==0x0e10)
+      allowed=r.payload&&link_policy_class(id,false)==LINK_CLASS_CONTROL;
+    else allowed=link_policy_class(id,false)==LINK_CLASS_CONTROL&&
       DspiProtocol::pagedLinkRuntimeAllowed(state->pagedProfile.channels,wire,r.payload);
     if(!allowed){unlock();return LinkAdmission::Invalid;}
   }
@@ -319,7 +324,8 @@ static LinkAdmission executeLocalImpl(const dspi_request_t& request,bool retry,b
       DspiProtocol::pagedEffectAllowed(state->pagedProfile.channels,r,nullptr)||
       DspiProtocol::pagedRadioAllowed(r,nullptr)||
       DspiProtocol::pagedSpectrumAllowed(state->pagedProfile.channels,r,nullptr))&&bytes&&capacity>=r.length;
-    else if(DspiProtocol::pagedPresetWriteAllowed(r,request.payload)||
+    else if((request.payload&&DspiProtocol::finalLinkEntryShape(state->pagedProfile,r))||
+            DspiProtocol::pagedPresetWriteAllowed(r,request.payload)||
             DspiProtocol::pagedSourceNameWriteAllowed(r,request.payload)||
             DspiProtocol::pagedPanelAudioAllowed(state->pagedProfile.channels,r,request.payload)||
             DspiProtocol::pagedEffectAllowed(state->pagedProfile.channels,r,request.payload)||

@@ -1,4 +1,5 @@
 // Included last: deliberately no new UART owner and no player implementation.
+#include "PanelOutputLinks.h"
 namespace PanelRuntime {
 using PanelControlMenus::Page;
 using PanelControlMenus::ValueKind;
@@ -376,6 +377,7 @@ static bool guardedStop(){
   if(mediaPlayerPoc.active()||mediaPlaybackSuspended||mediaCurrentPath[0]||mediaTrackTransitionActive()||!networkMediaGuardQuiet())stopMediaPlayback("panel hardware/preset action");
   return !mediaPlayerPoc.active()&&!mediaTrackTransitionActive()&&!mediaPlayerPoc.seeking()&&!mediaPlaybackBufferLow()&&!mediaRouteRestorePending&&networkMediaGuardQuiet();
 }
+#include "PanelOutputLinksUi.inc"
 static uint16_t rolesMask(uint8_t row){return row==1||row==2?model.roles.subs:(model.roles.left|model.roles.right);}
 static void beginLocal(float value){localValue=originalValue=value;editGeneration=generation;editPage=menuPage;editRow=menuIndex;editActive=true;awaitingEdit=false;drawMenu();}
 static bool openDecimal(float value,float low,float high,uint8_t dp,const char *unit){
@@ -406,7 +408,7 @@ static void resultToast(){
 }
 } // namespace PanelRuntime
 
-bool panelOwnsPage(MenuPage p){return p>=PAGE_SPEAKERS&&p<=PAGE_COPY_PREVIEW;}
+bool panelOwnsPage(MenuPage p){return (p>=PAGE_SPEAKERS&&p<=PAGE_COPY_PREVIEW)||p==PAGE_CHANNEL_LINKS||p==PAGE_CHANNEL_LINK_EDIT;}
 String panelPageTitle(MenuPage p){using namespace PanelRuntime;static const char *titles[]={"Speakers","Speaker Setup","Groups","Assign Outputs","Outputs","Output","Routing","Route","Sum Mode","Source Pair","Equaliser","Inputs","Outputs","Equaliser","Bands","Band","Crossover","Crossover","Preset Tools","Choose Slot","Preset Preview","Starting Point","Input Names","Input Name","Hardware","Stereo Outputs","Stereo Slot","PDM Out","S/PDIF Inputs","S/PDIF Input","I2S Input","I2S Data Pins","I2S Clocks","Master Clock","ADAT","Confirm","Edit Name"};
   if(p==PAGE_SPEAKERS)return "Quick Controls";
   if(p==PAGE_SPEAKER_SETUP)return "Output Setup";
@@ -415,6 +417,8 @@ String panelPageTitle(MenuPage p){using namespace PanelRuntime;static const char
   if(p==PAGE_EQ_INPUTS)return "Input EQ";
   if(p==PAGE_COPY_DESTINATION)return "Copy To";
   if(p==PAGE_COPY_PREVIEW)return "Copy Parameters";
+  if(p==PAGE_CHANNEL_LINKS)return "Channel Links";
+  if(p==PAGE_CHANNEL_LINK_EDIT)return "Edit Channel Link";
   if(p==PAGE_PANEL_NUMBER)return panelMenuName(numberParent,numberRow);
   if(p==PAGE_EQ_TARGET)return model.eqOutput?outputLabel(model.target):inputLabel(model.target);
   if(p==PAGE_PANEL_CONFIRM&&confirmation==ConfirmAction::Hardware)return String("DSP ")+String(field(editPage,editRow).label);
@@ -422,12 +426,14 @@ String panelPageTitle(MenuPage p){using namespace PanelRuntime;static const char
   if(p==PAGE_PANEL_CONFIRM&&confirmation==ConfirmAction::LinkBand)return String("Copy ")+(linkedBand>=20?String("XO ")+String(linkedBand-19):String("Band ")+String(linkedBand+1));
   if(p==PAGE_PANEL_CONFIRM&&confirmation==ConfirmAction::CopyParameters)return "Copy Parameters";
   if(p==PAGE_OUTPUT)return outputLabel(model.output);if(p==PAGE_EQ_BAND)return String("Band ")+String(model.band+1);if(p==PAGE_XO_BAND)return String("XO ")+String(model.band+1);return titles[int(p)-int(PAGE_SPEAKERS)];}
-uint8_t panelMenuCount(MenuPage p){using namespace PanelRuntime;if(p==PAGE_EQ_BAND)return bandRows();if(p==PAGE_INPUT_NAMES)return aliasSourceCount();if(p==PAGE_HARDWARE&&directCoreUsable())return 7;return model.count(page(p));}
+uint8_t panelMenuCount(MenuPage p){using namespace PanelRuntime;if(p==PAGE_CHANNEL_LINKS)return 13;if(p==PAGE_CHANNEL_LINK_EDIT)return 10;if(p==PAGE_OUTPUTS&&nativeOutputLinksAvailable())return model.count(page(p))+1;if(p==PAGE_EQ_BAND)return bandRows();if(p==PAGE_INPUT_NAMES)return aliasSourceCount();if(p==PAGE_HARDWARE&&directCoreUsable())return 7;return model.count(page(p));}
 String panelMenuName(MenuPage p,uint8_t r){using namespace PanelRuntime;
   switch(p){case PAGE_SPEAKERS:{static const char *s[]={"Speakers","Subwoofer","Sub Level","Balance"};return s[r<4?r:3];}
     case PAGE_SPEAKER_SETUP:return r?"Restore Saved":"Speaker Groups";
     case PAGE_SPEAKER_GROUPS:return r==0?"Left":r==1?"Right":"Subs";
-    case PAGE_OUTPUTS:if(r>=model.map.outputs){uint8_t rows=model.map.outputs?model.map.outputs:1;return r==rows?"Quick Controls":r==rows+1?"Setup":"Unavailable";}return outputLabel(r);
+    case PAGE_OUTPUTS:if(r>=model.map.outputs){uint8_t rows=model.map.outputs?model.map.outputs:1;return r==rows?"Quick Controls":r==rows+1?"Setup":nativeOutputLinksAvailable()?"Channel Links":"Unavailable";}return outputLabel(r);
+    case PAGE_CHANNEL_LINKS:return r>=12?String("Back"):String("Link ")+String(r+1);
+    case PAGE_CHANNEL_LINK_EDIT:{static const char* names[]={"Output A","Output B","EQ","Crossover","Gain","Delay","Mute","Apply Link","Remove Link","Back"};return names[r<10?r:9];}
     case PAGE_SPEAKER_MEMBERS:case PAGE_EQ_OUTPUTS:return outputLabel(r);
     case PAGE_OUTPUT:{static const char *s[]={"Mute","Gain","Delay","EQ / Crossover","Routing","Rename","Enabled","Copy Parameters"};return s[r<8?r:7];}
     case PAGE_ROUTING:return r<model.visibleInputs()?inputLabel(r):String("Sum Mode");
@@ -474,6 +480,20 @@ static String fieldValueText(const Field &f,float value){
 }
 }
 String panelMenuValue(MenuPage p,uint8_t r){using namespace PanelRuntime;
+  if(p==PAGE_CHANNEL_LINKS){
+    if(r>=12)return "";
+    const auto &entry=NativeOutputLinks::pageTable.entries[r];
+    return entry.channels()?"Configured":"Empty";
+  }
+  if(p==PAGE_CHANNEL_LINK_EDIT){
+    using namespace NativeOutputLinks;
+    if(r==0||r==1)return outputLabel(r?second:first);
+    if(r==2||r==3||r==6)return (draft.bytes[2]&(r==2?Eq:r==3?Crossover:Mute))?"On":"Off";
+    if(r==4||r==5)return mode(r==4?Gain:Delay);
+    if(r==7)return applyArmed?"Confirm":"Preview";
+    if(r==8)return !baseline.channels()?"Unavailable":removeArmed?"Confirm":"Unlink";
+    return "";
+  }
   if(p==PAGE_PANEL_CONFIRM){if(r>=2)return r==2?"Default":"Confirm";
     if(confirmation==ConfirmAction::CopyParameters)return String("Out ")+String((r?copyJob.target:copyJob.source)+1);
     if(confirmation==ConfirmAction::LinkBand)return String(model.eqOutput?"Out ":"In ")+String(int((r?linkedTarget:linkedSource)-(model.eqOutput?model.map.inputs:0))+1);
@@ -527,7 +547,7 @@ const char *panelMenuUnit(MenuPage p,uint8_t r){using namespace PanelRuntime;
   for(unsigned i=0;t[i];++i){if(t[i]>='0'&&t[i]<='9')digit=true;else if(t[i]!='.'&&t[i]!='-'&&t[i]!='+')return "";}if(!digit)return "";
   if(p==PAGE_SPEAKERS&&(r==2||r==3))return "dB";if(p==PAGE_EQ_BAND){auto f=bandField(r);return f==PanelControls::BandField::GainDb?"dB":f==PanelControls::BandField::Frequency||f==PanelControls::BandField::TargetFrequency?"Hz":"";}
   if(p==PAGE_XO_BAND)return r==4?"Hz":r==3?"dB/oct":"";return field(p,r).unit;}
-int8_t panelMainIndex(MenuPage p){using namespace PanelRuntime;if(p==PAGE_PANEL_NUMBER)return panelMainIndex(numberParent);Page q=page(p);for(unsigned i=0;i<8;++i){if(q==Page::Effects||q==Page::Equaliser)return 4;if(q==Page::Preset||q==Page::PresetTools)return 2;if(q==Page::System||q==Page::Hardware||q==Page::InputNames)return 5;if(q==Page::Speakers||q==Page::Outputs)return 3;q=model.parent(q);}return 3;}
+int8_t panelMainIndex(MenuPage p){using namespace PanelRuntime;if(p==PAGE_CHANNEL_LINKS||p==PAGE_CHANNEL_LINK_EDIT)return 3;if(p==PAGE_PANEL_NUMBER)return panelMainIndex(numberParent);Page q=page(p);for(unsigned i=0;i<8;++i){if(q==Page::Effects||q==Page::Equaliser)return 4;if(q==Page::Preset||q==Page::PresetTools)return 2;if(q==Page::System||q==Page::Hardware||q==Page::InputNames)return 5;if(q==Page::Speakers||q==Page::Outputs)return 3;q=model.parent(q);}return 3;}
 void panelEnterPage(MenuPage p){using namespace PanelRuntime;
   if(p==PAGE_PANEL_NUMBER)return; // retain originating confirmed recipe until Apply
   awaitingEdit=false;if(control.busy()&&!control.sent())control.cancel();cachePage=uint16_t(p);clearCells();statusText="";
@@ -572,7 +592,7 @@ static bool startFieldWrite(MenuPage p,uint8_t row,float desired){
   bool ok=control.startScalar(f.get,f.set,f.selector,desired,f.kind);
   if(ok&&f.get==0xee){control.readBytes=8;control.readOffset=4;}return ok;
 }
-static void startRoleRead(uint8_t job,uint16_t mask){groupJob=job;groupMask=mask;groupAt=0;confirmedTargets=0;operationCancelled=false;}
+static void startRoleRead(uint8_t job,uint16_t mask){if(NativeOutputLinks::touches(mask)){showToast("Linked outputs - use channel controls");return;}groupJob=job;groupMask=mask;groupAt=0;confirmedTargets=0;operationCancelled=false;}
 static bool launchLinkedSource(){linkStage=0;return linkedXoEnable?control.startXoEnabled(linkedSource,linkedBand,linkedValue==0):control.startBand(linkedSource,linkedBand,linkedField,linkedValue);}
 static bool startBandWrite(float value){
   PanelControls::BandField f=menuPage==PAGE_EQ_BAND?bandField(menuIndex):PanelControls::BandField::Frequency;
@@ -597,6 +617,9 @@ static bool startBandWrite(float value){
   if(model.link){
     const uint8_t partner=model.target^1,limit=model.eqOutput?model.map.outputs:model.visibleInputs();
     if(partner>=limit)return false;
+    if(model.eqOutput&&NativeOutputLinks::touches(uint16_t((1u<<model.target)|(1u<<partner)))){
+      showToast("Use native Channel Links");return false;
+    }
     linkedSource=eqId();linkedTarget=(model.eqOutput?model.map.inputs:0)+partner;linkedBand=eqBand();linkedField=f;linkedValue=value;
     linkType=uint8_t(cells[0].value);linkGeneration=generation;linkedCopy=linkedSecond=false;linkedXoEnable=menuPage==PAGE_XO_BAND&&menuIndex==0;linkStage=1;return true;
   }
@@ -635,6 +658,8 @@ bool panelSelect(){using namespace PanelRuntime;
   if(editActive){panelApply();drawMenu();return true;}
   const uint8_t r=menuIndex;
   switch(menuPage){
+    case PAGE_CHANNEL_LINKS:return NativeOutputLinks::edit(r);
+    case PAGE_CHANNEL_LINK_EDIT:return NativeOutputLinks::pick(r);
     case PAGE_SPEAKERS:
       if(!rolesMask(r)){showToast("Assign roles in Setup");break;}
       if(!model.map.writable){showToast("Read-only firmware");break;}
@@ -648,7 +673,7 @@ bool panelSelect(){using namespace PanelRuntime;
       if(!model.assignRole(model.group,r,(mask&(1u<<r))==0)){showToast("Already assigned to another role");break;}
       if(panelActiveSlot()<10){RoleDraft &draft=roleDrafts[panelActiveSlot()];memcpy(draft.record.serial,serial,17);draft.record.roles=model.roles;draft.dirty=true;rolesDirty=true;}
       gainBaseline.valid=subBaseline.valid=balanceBaseline.valid=false;savedKnown=false;markDeferredPreference(PREF_DIRTY_PANEL_CONTROLS);break;}
-    case PAGE_OUTPUTS:{uint8_t rows=model.map.outputs?model.map.outputs:1;if(r>=rows){enterPage(r==rows?PAGE_SPEAKERS:PAGE_SPEAKER_SETUP);return true;}if(!model.map.writable||r>=model.map.outputs){showToast("Read-only firmware");break;}model.output=r;enterPage(PAGE_OUTPUT);return true;}
+    case PAGE_OUTPUTS:{uint8_t rows=model.map.outputs?model.map.outputs:1;if(r>=rows){if(r==rows+2&&nativeOutputLinksAvailable())return NativeOutputLinks::open();enterPage(r==rows?PAGE_SPEAKERS:PAGE_SPEAKER_SETUP);return true;}if(!model.map.writable||r>=model.map.outputs){showToast("Read-only firmware");break;}model.output=r;enterPage(PAGE_OUTPUT);return true;}
     case PAGE_OUTPUT:
       if(r==7){if(!model.map.writable||!serialKnown){showToast("Confirmed identity required");break;}copyJob.source=model.output;copyJob.generation=generation;enterPage(PAGE_COPY_DESTINATION);return true;}
       if(r==5){uint8_t id=model.map.inputs+model.output;if(!model.map.writable||!namesKnown[id]){showToast("Wait for name read");break;}if(!namesEditable[id]){showToast("Native name needs Console ASCII");break;}openName(2,channelNames[id],Page::Output);return true;}
@@ -739,6 +764,7 @@ bool panelSelect(){using namespace PanelRuntime;
       if(r==2){if(confirmation==ConfirmAction::LinkBand){linkStage=0;linkedTarget=255;}if(confirmation==ConfirmAction::Sum){menuPage=returnPage;uiView=VIEW_MENU;editActive=false;}else enterPage(returnPage);menuIndex=returnRow;confirmation=ConfirmAction::None;drawMenu();return true;}
       if(confirmation==ConfirmAction::CopyParameters){
         if(copyJob.generation!=generation||!model.map.writable||!serialKnown||copyJob.target>=model.map.outputs||copyJob.source>=model.map.outputs||copyJob.source==copyJob.target){showToast("Changed - reopen copy");break;}
+        if(NativeOutputLinks::touches(uint16_t(1u<<copyJob.target))){showToast("Linked output - copy blocked");break;}
         copyJob.stage=1;copyJob.read=copyJob.write=0;operationCancelled=false;hardwareAction=false;confirmedTargets=0;enterPage(PAGE_OUTPUT);menuIndex=7;showToast("Reading source parameters");return true;
       }
       if(confirmation==ConfirmAction::LinkBand){if(linkStage!=2||linkGeneration!=generation){linkStage=0;linkedTarget=255;showToast("Changed - edit again");break;}linkedCopy=true;enterPage(returnPage);menuIndex=returnRow;if(!launchLinkedSource()){linkedTarget=255;showToast("Copy rejected");}return true;}
@@ -916,6 +942,10 @@ void panelCancel(){using namespace PanelRuntime;awaitingEdit=false;name.cancel()
   if(!saveAttempted&&!renameAttempted)presetStage=0;else presetCancelled=true;
   if(nameStage<=2)nameStage=0;else nameReturnAllowed=false;editActive=false;}
 bool panelBack(){using namespace PanelRuntime;if(!panelOwnsPage(menuPage))return false;
+  if(menuPage==PAGE_CHANNEL_LINKS||menuPage==PAGE_CHANNEL_LINK_EDIT){
+    NativeOutputLinks::removeArmed=NativeOutputLinks::applyArmed=false;
+    enterPage(menuPage==PAGE_CHANNEL_LINKS?PAGE_OUTPUTS:PAGE_CHANNEL_LINKS);return true;
+  }
   if(menuPage==PAGE_PANEL_NUMBER){panelCancel();closeNumber();drawMenu();return true;}
   if(editActive){panelCancel();drawMenu();return true;}
   if(menuPage==PAGE_PANEL_NAME){panelCancel();enterPage(native(model.nameParent));return true;}
@@ -1234,6 +1264,7 @@ void servicePanelControls(){using namespace PanelRuntime;
   }
   if(!visible&&!sourceNames.busy()&&!control.busy()&&!hardwareGuard&&!nameStage&&!presetStage&&!groupJob&&!sumStage&&!linkStage&&!copyJob.stage)return;
   if(!visible||editActive)return;
+  if(menuPage==PAGE_CHANNEL_LINKS||menuPage==PAGE_CHANNEL_LINK_EDIT)return;
   if(!paged&&!capabilityAttempted){capabilityService();drawMenu();return;}
   const uint8_t active=paged?directPagedStatus.activePreset:dspi.activePreset;
   if(roleSlot!=active)panelPresetChanged(active);

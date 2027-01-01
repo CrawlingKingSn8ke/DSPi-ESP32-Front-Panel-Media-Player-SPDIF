@@ -135,6 +135,92 @@ int main() {
   wrong[0]=38; wrong[6]=0x94; wrong[7]=0x18;
   CHECK(beta3Profile(platform,7,wrong,16).layout == Layout::Unknown);
 
+  // Final uses the same paged protocol major, but not the beta3 wire layout.
+  const uint8_t finalPlatform[] = {1,1,0x17,8,1,7,0};
+  const uint8_t finalHeader[] = {42,1,16,8,8,12,0x3c,0x16,1,0,0x17,0,0,0,0,0};
+  auto final = identifyPagedProfile(finalPlatform,7,finalHeader,16);
+  CHECK(final.layout == Layout::V42 && final.meterBytes() == 39 && final.directoryBytes() == 5);
+  CHECK(!final.channels.writable);
+  CHECK(identifyPagedProfile(platform,7,finalHeader,16).layout == Layout::Unknown);
+  CHECK(identifyPagedProfile(finalPlatform,7,counts,16).layout == Layout::Unknown);
+  CHECK(identifyPagedProfile(finalPlatform,7,finalHeader,15).layout == Layout::Unknown);
+  uint8_t finalSmallPlatform[7], finalSmall[16];
+  memcpy(finalSmallPlatform,finalPlatform,7); memcpy(finalSmall,finalHeader,16);
+  finalSmallPlatform[0]=0; finalSmallPlatform[3]=4;
+  finalSmall[1]=0; finalSmall[2]=6; finalSmall[3]=4; finalSmall[4]=2;
+  CHECK(identifyPagedProfile(finalSmallPlatform,7,finalSmall,16).meterBytes()==19);
+  CommandGate finalGate;
+  finalGate.acceptProbe(Probe::Paged);
+  CHECK(finalGate.acceptPagedProfile(final));
+  CHECK(finalGate.admits({true,0x15,0,0x0200,5}));
+  CHECK(!finalGate.admits({true,0x15,0,0x0200,7}));
+  CHECK(!finalGate.admits({true,0x51,0,0x0500,1}));
+  CHECK(!coreWriteAllowed(final,coreByteWrite(0x0551,0)));
+  CHECK(!coreWriteAllowed(final,CoreWrite{{false,0x52,0,0x0500,0},{}}));
+  CHECK(coreWriteAllowed(final,coreByteWrite(0x0310,9)));
+  CHECK(!coreWriteAllowed(profile,coreByteWrite(0x0310,9)));
+  CHECK(finalGate.admits({true,0x13,0,0x0300,4}) && !finalGate.admits({true,0x55,0,0x0d00,4}));
+  CHECK(bridgeLayoutAllows(final,{true,0x40,0,0x0200,5692}));
+  CHECK(!bridgeLayoutAllows(final,{true,0x40,0,0x0200,5920}));
+  CHECK(!bridgeLayoutAllows(final,{false,0x52,0,0x0500,0}));
+  CHECK(!bridgeLayoutAllows(final,{false,0x51,0,0x0500,1}));
+  CHECK(!bridgeLayoutAllows(final,{false,0x49,0,0x0d00,2})); // USB-only
+  CHECK(bridgeLayoutAllows(final,{true,0x10,11,0x0e00,24}));
+  CHECK(!bridgeLayoutAllows(final,{true,0x10,12,0x0e00,24}));
+  CHECK(!bridgeLayoutAllows(profile,{true,0x10,11,0x0e00,24}));
+  CommandGate finalDiscovery;
+  Profile discovered{};
+  CHECK(discover(finalDiscovery,[&](const WireRequest &r,DiscoveryReply &reply){
+    CHECK(r.get && finalDiscovery.admits(r));
+    if(r.index==0x0100 && r.opcode==0x10){
+      const uint8_t hi[16]={'D','S','P','i',1,0,14};
+      memcpy(reply.data,hi,16);reply.length=16;
+    } else if(r.index==0x0100 && r.opcode==0x20){
+      memcpy(reply.data,finalPlatform,7);reply.length=7;
+    } else if(r.index==0x0200 && r.opcode==0x40){
+      memcpy(reply.data,finalHeader,16);reply.length=16;
+    } else return false;
+    return true;
+  },&discovered,true)==DiscoveryResult::PagedV42 && discovered.layout==Layout::V42);
+  const uint8_t finalDir[]={3,0,0,0,1};
+  PresetDirectorySweep finalDirectory;
+  finalDirectory.reset(final);
+  PresetDirectory finalNames;
+  uint8_t validName[32]={'T','V'};
+  CHECK(finalDirectory.request().length==5 && finalDirectory.accept(finalDir,5,finalNames));
+  CHECK(finalDirectory.request().address==0 && finalDirectory.accept(validName,32,finalNames));
+  CHECK(finalDirectory.request().address==1 && finalDirectory.accept(validName,32,finalNames));
+  CHECK(finalDirectory.request().length==5 && finalDirectory.accept(finalDir,5,finalNames));
+  CHECK(finalNames.occupied(1) && finalNames.active==1 && !strcmp(finalNames.names[1],"TV"));
+  const uint8_t sources[]={0x87,0x03,0x87,0x01}; // VBAN advertised, currently not selectable
+  SourceOptions options{};
+  CHECK(decodeFinalSourceOptions(sources,4,options) && options.valid==0x387 && options.selectable==0x187);
+  CHECK(coreNextSource(7,1,options.selectable,9)==8 && coreNextSource(8,1,options.selectable,9)==0);
+  const uint8_t malformedSources[]={0x87,0x01,0x87,0x03};
+  CHECK(!decodeFinalSourceOptions(malformedSources,4,options));
+  // A final preset load must not write a temporary master level into autosave.
+  unsigned finalLoads=0, finalMutes=0;
+  bool finalMuted=false;
+  auto muteFinal=[&](bool on){++finalMutes;finalMuted=on;return true;};
+  auto sendFinal=[&](uint8_t s){CHECK(s==2&&finalMuted);++finalLoads;return true;};
+  auto confirmFinal=[](uint8_t s){return s==2;};
+  CHECK(guardedFinalPresetLoad(2,-25,false,muteFinal,sendFinal,confirmFinal,
+    [](uint8_t &recall,float &master){recall=4;master=-40;return true;}));
+  CHECK(finalLoads==1 && finalMutes==3 && !finalMuted);
+  CHECK(!guardedFinalPresetLoad(2,-25,false,muteFinal,sendFinal,confirmFinal,
+    [](uint8_t &recall,float &master){recall=0;master=-40;return true;}));
+  CHECK(finalLoads==2 && finalMuted); // Unexpected attenuation change never un-mutes.
+  const uint8_t waiting[16]={8,0,0,0xff,1,0,0,0,0x40};
+  const uint8_t committed[16]={0,0,0,0,2};
+  const uint8_t unrelated[16]={0,0,0,0,1,0,0,0,0x80};
+  const uint8_t failedSave[16]={0x20,0,1,0,1,0,0,0,0x40};
+  CHECK(finalLimitSaveState(waiting,16,1)==MasterLimitResult::WaitingForSilence);
+  CHECK(finalLimitSaveState(committed,16,1,true)==MasterLimitResult::Saved);
+  CHECK(finalLimitSaveState(committed,16,1)==MasterLimitResult::Applied);
+  CHECK(finalLimitSaveState(unrelated,16,1)==MasterLimitResult::Applied);
+  CHECK(finalLimitSaveState(failedSave,16,1)==MasterLimitResult::AutosaveFailed);
+  CHECK(finalLimitSaveState(nullptr,0,1)==MasterLimitResult::Applied);
+
   // EQ address belongs in wValue; Linkwitz Qp belongs in payload bytes 2/3.
   PagedWrite write{};
   const PanelControls::BandRecipe lt = {11,1,100,1,50,512};

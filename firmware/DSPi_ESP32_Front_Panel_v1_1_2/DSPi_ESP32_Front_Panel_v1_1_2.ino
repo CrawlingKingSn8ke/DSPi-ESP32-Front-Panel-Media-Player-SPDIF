@@ -1,6 +1,6 @@
 /*
-  DSPi ESP32 Control Panel v1.6.1
-  Target DSPi firmware: compatible v1.1.6 (runtime version readback)
+  DSPi ESP32 Control Panel
+  Target DSPi firmware: v1.1.7 final (with backward compatibility)
 
   Board:
   Waveshare ESP32-S3-LCD-2, landscape 320 x 240
@@ -77,6 +77,7 @@
 */
 
 #include <Arduino.h>
+#include "FrontPanelVersion.h"
 #include "DspiLinkHub.h"
 #include "DspiProtocolProfile.h"
 #include "DspiPanelPagedAudio.h"
@@ -5359,6 +5360,8 @@ enum MenuPage {
   PAGE_PICO_WIRELESS,
   PAGE_PICO_WIFI,
   PAGE_PICO_BLUETOOTH,
+  PAGE_CHANNEL_LINKS,
+  PAGE_CHANNEL_LINK_EDIT,
   PAGE_COUNT
 };
 #include "PanelControlRuntime.h"
@@ -7935,7 +7938,7 @@ static uint32_t directPagedPollAt = 0;
 static uint8_t directPagedBusyRetries = 0;
 static bool directPagedUiDirty = false;
 static uint8_t pagedEffectIconKnown = 0;
-static uint8_t directInputMask = 1;
+static uint16_t directInputMask = 1;
 static bool directPagedReload = false;
 static bool directPagedRefresh = false;
 static uint32_t directPagedLastPoll = 0;
@@ -7950,13 +7953,13 @@ static uint32_t directPresetPollAt=0;
 static void invalidateDirectPresetDirectory()
 {
   directPresetDirectory={};
-  directPresetDirectorySweep={};
+  directPresetDirectorySweep.reset(directPagedProfile);
   directPresetPollAt=0;
 }
 
 void dspiInvalidateDirectIdentity()
 {
-  if (directPagedProfile.layout == DspiProtocol::Layout::V38) mediaDspiSourcePrimed = false;
+  if (directPagedProfile.paged()) mediaDspiSourcePrimed = false;
   directIdentityReady = false;
   directIdentityRetryAt = 0;
   directProtocol.invalidate();
@@ -7991,7 +7994,7 @@ static void noteDirectPagedFeedback(uint8_t fields)
 
 static bool handlePagedOrUnidentifiedNotification(const uint8_t *payload,uint16_t length)
 {
-  if (directPagedProfile.layout != DspiProtocol::Layout::V38) {
+  if (!directPagedProfile.paged()) {
     if (DspiLink::transportOwnsUart()) return DspiLink::transportStatus().pagedIdentityKnown;
     return !directIdentityReady;
   }
@@ -8004,7 +8007,8 @@ static bool handlePagedOrUnidentifiedNotification(const uint8_t *payload,uint16_
   if (action==DspiProtocol::PagedNotice::Reload)
     noteDirectPagedFeedback(uint8_t(DspiProtocol::FeedbackReload|DspiProtocol::FeedbackPreset));
   if (action==DspiProtocol::PagedNotice::Refresh) {
-    const uint8_t changes=DspiProtocol::pagedNoticeFeedback(payload,length);
+    const uint8_t changes=directPagedProfile.layout==DspiProtocol::Layout::V38
+        ? DspiProtocol::pagedNoticeFeedback(payload,length) : 0;
     noteDirectPagedFeedback(changes ? changes : uint8_t(DspiProtocol::FeedbackSweep));
   }
   return true;
@@ -8023,7 +8027,8 @@ static bool dspiReadDirectControl(const DspiProtocol::WireRequest &r, UartFrame 
         !DspiProtocol::pagedSpectrumAllowed(directPagedProfile.channels,r,nullptr)) return false;
   } else {
     if (!directPagedStatus.valid) return false;
-    if (!DspiProtocol::pagedPresetWriteAllowed(r,payload) &&
+    if (!(payload&&DspiProtocol::finalLinkEntryShape(directPagedProfile,r)) &&
+        !DspiProtocol::pagedPresetWriteAllowed(r,payload) &&
         !DspiProtocol::pagedSourceNameWriteAllowed(r,payload) &&
         !DspiProtocol::pagedPanelAudioAllowed(directPagedProfile.channels,r,payload) &&
         !DspiProtocol::pagedEffectAllowed(directPagedProfile.channels,r,payload) &&
@@ -8068,11 +8073,13 @@ bool dspiIdentifyDirect()
         reply.length = frame.length;
         memcpy(reply.data, frame.payload, frame.length);
         return true;
-      }, &directPagedProfile);
+      }, &directPagedProfile,true);
   directIdentityReady = found == DspiProtocol::DiscoveryResult::Legacy;
   directIdentityRetryAt = directIdentityReady ? 0 : millis() + 1000;
-  if (found == DspiProtocol::DiscoveryResult::PagedV38) {
-    Serial.println("DSPi UART: beta3 V38 detected");
+  if (directPagedProfile.paged()) {
+    invalidateDirectPresetDirectory();
+    Serial.println(directPagedProfile.layout==DspiProtocol::Layout::V42?
+                   "DSPi UART: final V42 detected":"DSPi UART: beta3 V38 detected");
   }
   return directIdentityReady;
 }
@@ -8095,11 +8102,13 @@ static void syncDirectPagedOwner()
   const bool rp2350=link.pagedIdentity.platform[0]==1;
   const uint8_t outputs=link.pagedIdentity.platform[3];
   DspiProtocol::Profile verified{};
-  verified.layout=DspiProtocol::Layout::V38;
+  verified.layout=link.pagedIdentity.wireLayout==42?DspiProtocol::Layout::V42:
+      link.pagedIdentity.wireLayout==38?DspiProtocol::Layout::V38:DspiProtocol::Layout::Unknown;
   verified.channels={uint8_t(rp2350?8:2),outputs,uint8_t(outputs/2),false};
   directProtocol.acceptProbe(DspiProtocol::Probe::Paged);
   if (!directProtocol.acceptPagedProfile(verified)) return;
   directPagedProfile=verified;
+  invalidateDirectPresetDirectory();
   directPagedWorkerGeneration=link.generation;
 }
 
@@ -8157,7 +8166,7 @@ static void serviceDirectPagedStatus()
 {
   syncDirectPagedOwner();
   const uint32_t now = millis();
-  if (directPagedProfile.layout != DspiProtocol::Layout::V38 || dspiRequestInFlight ||
+  if (!directPagedProfile.paged() || dspiRequestInFlight ||
       (DspiLink::transportOwnsUart()&&!directPagedWorkerGeneration)) return;
   if (directPagedWorkerGeneration)
     noteDirectPagedFeedback(DspiLink::takeHubPagedFeedback(directPagedWorkerGeneration));
@@ -8212,7 +8221,8 @@ static void serviceDirectPagedStatus()
     directPagedLastWasFeedback=true;
     const auto previous=directPagedStatus;
     if (read && !frame.status &&
-        directPagedSweep.mergeVerifiedLevel(field,frame.payload,frame.length,directPagedStatus)) {
+        directPagedSweep.mergeVerifiedLevel(field,frame.payload,frame.length,directPagedStatus,
+                                           directPagedProfile.lastSource())) {
       // A staged SET can answer before its new source or slot is active.
       // Keep checking until it actually changes or the short hint expires.
       if((field!=DspiProtocol::FeedbackSource||previous.source!=directPagedStatus.source)&&
@@ -8253,7 +8263,7 @@ static void serviceDirectPagedStatus()
     publishPagedStatusChanges(lastShown);
   }
   if (initial && directPagedStatus.valid) {
-    Serial.printf("DSPi UART: beta3 status: %s, source %u, %lu Hz, user %.2f dB, master %.2f dB, mute %u\n",
+    Serial.printf("DSPi UART: paged status: %s, source %u, %lu Hz, user %.2f dB, master %.2f dB, mute %u\n",
                   directPagedStatus.serial, unsigned(directPagedStatus.source),
                   (unsigned long)directPagedStatus.rate, directPagedStatus.userDb,
                   directPagedStatus.masterDb, unsigned(directPagedStatus.userMute));
@@ -8262,7 +8272,7 @@ static void serviceDirectPagedStatus()
 
 static bool directCoreUsable()
 {
-  if (!directPagedStatus.valid || directPagedProfile.layout!=DspiProtocol::Layout::V38) return false;
+  if (!directPagedStatus.valid || !directPagedProfile.paged()) return false;
   if (!DspiLink::transportOwnsUart()) return !directPagedWorkerGeneration;
   const auto link=DspiLink::transportStatus();
   return directPagedWorkerGeneration && link.pagedIdentityKnown &&
@@ -8433,6 +8443,13 @@ static PanelControls::ChannelMap directPanelAudioMap()
 
 static void refreshDirectInputOptions()
 {
+  if(directPagedProfile.layout==DspiProtocol::Layout::V42){
+    uint8_t data[4]{};
+    DspiProtocol::SourceOptions options{};
+    if(readDirectCoreValue(0x0313,4,data)&&DspiProtocol::decodeFinalSourceOptions(data,4,options))
+      directInputMask=options.selectable;
+    return;
+  }
   uint8_t spdif[7]{}, enabled[1]{}, bt[4]{};
   uint8_t choices = directInputMask | 1;
   constexpr uint8_t spdifBits = (1u<<1) | (7u<<4);
@@ -8522,8 +8539,13 @@ static bool servicePicoWireless()
       if(p.countryKnown){p.country[0]=b[0];p.country[1]=b[1];}
       break;
     default:
-      p.btKnown=picoRadioExchange(true,0x55,b,4);
-      if(p.btKnown)p.bt=b[0];
+      if(directPagedProfile.layout==DspiProtocol::Layout::V42){
+        p.btKnown=readDirectCoreValue(0x0d49,16,b)&&b[0]==3&&b[1]==4&&(b[6]&1);
+        if(p.btKnown)p.bt=b[4];
+      }else{
+        p.btKnown=picoRadioExchange(true,0x55,b,4);
+        if(p.btKnown)p.bt=b[0];
+      }
       break;
   }
   return true;
@@ -8604,6 +8626,45 @@ static bool runDirectCoreWrite(const DspiProtocol::CoreWrite &w, unsigned attemp
 
 static DspiProtocol::MasterLimitResult applyDirectMasterLimit(float db)
 {
+  if(directPagedProfile.layout==DspiProtocol::Layout::V42){
+    using namespace DspiProtocol;
+    uint8_t before[16]{},after[16]{};
+    CoreWrite target{};
+    if(!makeCoreVolumeWrite(true,db,target)||!readDirectCoreValue(0x0221,16,before))
+      return MasterLimitResult::Unavailable;
+    if(!runDirectCoreWrite(target,4))return MasterLimitResult::SaveUnconfirmed;
+    if(!readDirectCoreValue(0x0221,16,after))return MasterLimitResult::Applied;
+    const uint32_t savesBefore=saveStatusWord(before+4);
+    auto state=finalLimitSaveState(after,16,savesBefore);
+    // STORE.SAVE_NOW is global, not a master-only write. Only request it from
+    // the explicit editor confirmation, on direct UART, and while Master is
+    // the only pending record and there is no Console save hold. Link and
+    // mixed pending records keep the Pico's normal autosave policy.
+    constexpr uint32_t masterBit=1u<<6;
+    if(DspiLink::transportOwnsUart() || ((before[0]|after[0])&0x10) ||
+        (saveStatusWord(before+8)&~masterBit) || saveStatusWord(after+8)!=masterBit ||
+        (state!=MasterLimitResult::Pending&&state!=MasterLimitResult::WaitingForSilence))
+      return state;
+    UartFrame reply{};
+    dspiRequestInFlight=true;
+    const auto sent=exchangePagedCore({false,0x22,0,0x0200,0},reply,nullptr);
+    dspiRequestInFlight=false;
+    // Never retry an ambiguous save. Only read back until the Pico confirms it.
+    if(sent==PagedCoreExchange::Failed){directCoreWireLost();return state;}
+    if(sent!=PagedCoreExchange::Answered||reply.status||reply.length)return state;
+    for(unsigned i=0;i<4;++i){
+      delay(i?65:200);
+      if(!readDirectCoreValue(0x0221,16,after))continue;
+      state=finalLimitSaveState(after,16,savesBefore,true);
+      if(state==MasterLimitResult::Saved){
+        uint8_t live[4]{};
+        return readDirectCoreValue(0x0550,4,live)&&coreWriteMatches(target,live,4)
+            ? state : MasterLimitResult::SaveUnconfirmed;
+      }
+      if(state==MasterLimitResult::AutosaveFailed||state==MasterLimitResult::Applied)break;
+    }
+    return state;
+  }
   if (DspiLink::transportOwnsUart() &&
       !DspiLink::hubAllowsLocal({false,0x52,0,0x0500,0,nullptr}))
     return DspiProtocol::MasterLimitResult::Unavailable;
@@ -8618,6 +8679,31 @@ static DspiProtocol::MasterLimitResult applyDirectMasterLimit(float db)
       return result==PagedCoreExchange::Answered && !reply.status && reply.length==0;
     },
     [](unsigned attempt){delay(attempt?70:250);});
+}
+
+static bool nativeOutputLinksAvailable()
+{
+  return directCoreUsable()&&directPagedProfile.layout==DspiProtocol::Layout::V42;
+}
+
+static bool nativeOutputLinkRead(uint16_t id,uint16_t address,uint8_t *data,uint8_t length)
+{
+  if(!nativeOutputLinksAvailable()||dspiRequestInFlight)return false;
+  dspiRequestInFlight=true;
+  const bool ok=readDirectCoreBytes({true,uint8_t(id),address,uint16_t(id&0xff00),length},data);
+  dspiRequestInFlight=false;
+  return ok;
+}
+
+static bool nativeOutputLinkWrite(uint8_t slot,const uint8_t *data)
+{
+  if(!nativeOutputLinksAvailable()||dspiRequestInFlight)return false;
+  UartFrame reply{};
+  dspiRequestInFlight=true;
+  const auto result=exchangePagedCore({false,0x10,slot,0x0e00,24},reply,data);
+  dspiRequestInFlight=false;
+  if(result==PagedCoreExchange::Failed)directCoreWireLost();
+  return result==PagedCoreExchange::Answered&&!reply.status&&!reply.length;
 }
 
 static bool toggleDirectUserMute()
@@ -9528,7 +9614,8 @@ bool picoInputPinSane(uint8_t pin, uint8_t platform, bool allowUnset)
 
 bool inputSourceAvailable(InputSource source)
 {
-  if (directCoreUsable()) return unsigned(source)<=7 && (directInputMask & (1u<<unsigned(source)));
+  if (directCoreUsable()) return unsigned(source)<=directPagedProfile.lastSource() &&
+      (directInputMask & (1u<<unsigned(source)));
   switch (source) {
     case SRC_USB:
     case SRC_OPTICAL:
@@ -9551,13 +9638,16 @@ bool inputSourceAvailable(InputSource source)
 InputSource nextInputSourceChoice(InputSource current, int direction)
 {
   if (directCoreUsable())
-    return static_cast<InputSource>(DspiProtocol::coreNextSource(uint8_t(current),direction,directInputMask));
+    return static_cast<InputSource>(DspiProtocol::coreNextSource(
+        uint8_t(current),direction,directInputMask,directPagedProfile.lastSource()));
   return static_cast<InputSource>(panelNextInput(static_cast<uint8_t>(current),direction));
 }
 
 String inputSourceDisplayText(InputSource source)
 {
   if (uint8_t(source)==7) return "Bluetooth";
+  if (uint8_t(source)==8) return "AirPlay";
+  if (uint8_t(source)==9) return "VBAN";
   switch (source) {
     case SRC_USB: return "USB";
     case SRC_OPTICAL: return "S/PDIF";
@@ -10568,7 +10658,7 @@ bool restoreDspiMediaRoute()
   mediaRouteRestorePending = true;
   if (mediaRoute.paged) {
     uint8_t source[1]{};
-    if (directCoreUsable() && readDirectCoreValue(0x0310,1,source) && source[0]<=7) {
+    if (directCoreUsable() && readDirectCoreValue(0x0310,1,source) && source[0]<=directPagedProfile.lastSource()) {
       const bool shouldRestore = DspiProtocol::coreRestoreMediaSource(
           mediaRoute.pagedSerial,directPagedStatus.serial,source[0],
           mediaRoute.pagedOwnsSource,mediaRoute.pagedLastSource);
@@ -10676,7 +10766,7 @@ static bool activatePagedMediaRoute(uint32_t rate)
   uint8_t config[7]{}, source[1]{}, status[16]{};
   if (!readDirectCoreValue(0x0324,7,config) ||
       !DspiProtocol::coreMediaPinMatches(config,7,MEDIA_PICO_SPDIF_RX_PIN) ||
-      !readDirectCoreValue(0x0310,1,source) || source[0]>7) return false;
+      !readDirectCoreValue(0x0310,1,source) || source[0]>directPagedProfile.lastSource()) return false;
   // A resume or seek must not claim back the input the user selected in
   // Console after starting music, even if the periodic poll hasn't seen it.
   if (mediaRoute.pagedOwnsSource && source[0]!=mediaRoute.pagedLastSource) return false;
@@ -10820,7 +10910,7 @@ bool prepareDspiMediaRoute(uint32_t sampleRate, bool userInitiated)
 {
   if (directCoreUsable() && !mediaRoute.captured) {
     uint8_t source[1]{};
-    if (!readDirectCoreValue(0x0310,1,source) || source[0]>7) return false;
+    if (!readDirectCoreValue(0x0310,1,source) || source[0]>directPagedProfile.lastSource()) return false;
     mediaRoute.captured = true;
     mediaRoute.paged = true;
     mediaRoute.source = (InputSource)source[0];
@@ -12302,7 +12392,8 @@ static const char *editDirectPagedPreset(uint8_t slot,bool save,bool newSlot,con
   };
   const auto mask=[](const uint8_t *d){return uint16_t(d[0]|uint16_t(d[1])<<8);};
   uint8_t before[7]{},after[7]{};
-  if(!readDirectCoreValue(0x0215,7,before))return "Directory unavailable";
+  const auto directoryLength=directPagedProfile.directoryBytes();
+  if(!readDirectCoreValue(0x0215,directoryLength,before))return "Directory unavailable";
   if(bool(mask(before)&(1u<<slot))==newSlot)return "Slot changed - reopen";
   if(requireActive&&before[4]!=slot)return "Active preset changed - reopen";
   bool panelSaved=true;
@@ -12312,7 +12403,7 @@ static const char *editDirectPagedPreset(uint8_t slot,bool save,bool newSlot,con
     invalidateDirectPresetDirectory();
     directPagedReload=true;
     delay(PRESET_SAVE_REFRESH_MS);
-    if(readDirectCoreValue(0x0215,7,after))
+    if(readDirectCoreValue(0x0215,directoryLength,after))
       evidence=pagedPresetSaveEvidence(slot,before[4],mask(before),after[4],mask(after));
     if(evidence==PresetSaveEvidence::Unconfirmed || (!ack&&evidence!=PresetSaveEvidence::Observed))
       return ack?"Save accepted - check slot":"Save unconfirmed";
@@ -12341,28 +12432,24 @@ static bool loadDirectPagedPreset(uint8_t slot,bool announce)
       mediaTrackTransitionActive() || mediaRoute.captured || mediaRouteRestorePending ||
       !networkMediaGuardQuiet()) return false;
   uint8_t directory[7]{},mute[1]{},master[4]{};
-  if (!readDirectCoreValue(0x0215,7,directory) ||
+  const auto profile=directPagedProfile;
+  if (!readDirectCoreValue(0x0215,profile.directoryBytes(),directory) ||
       !(uint16_t(directory[0]|uint16_t(directory[1])<<8)&(1u<<slot))) return false;
   if (directory[4]==slot) return true;
   if (!readDirectCoreValue(0x0550,4,master) ||
       !readDirectCoreValue(0x0561,1,mute) || mute[0]>1) return false;
   float confirmedUser=0;
-  if(directory[6]>1)return false;
-  const bool loaded=DspiProtocol::guardedPresetLoad(slot,DspiProtocol::coreVolumeReply(master),mute[0]!=0,directory[6]==1,
-    [](float db){
-      DspiProtocol::CoreWrite w{};
-      return DspiProtocol::makeCoreVolumeWrite(true,db,w)&&runDirectCoreWrite(w,3);
-    },
-    [](bool on){return runDirectCoreWrite(DspiProtocol::coreByteWrite(0x0561,on),3);},
-    [](uint8_t target){
+  if(profile.layout==DspiProtocol::Layout::V38&&directory[6]>1)return false;
+  const auto setMute=[](bool on){return runDirectCoreWrite(DspiProtocol::coreByteWrite(0x0561,on),3);};
+  const auto sendLoad=[](uint8_t target){
       if (!directCoreUsable()||dspiRequestInFlight)return false;
       UartFrame reply{};
       dspiRequestInFlight=true;
       const auto result=exchangePagedCore({false,0x11,target,0x0200,0},reply,nullptr);
       dspiRequestInFlight=false;
       return result==PagedCoreExchange::Answered&&!reply.status&&!reply.length;
-    },
-    [](uint8_t target){
+    };
+  const auto confirmLoad=[](uint8_t target){
       delay(180);
       for(unsigned attempt=0;attempt<8&&directCoreUsable();++attempt){
         uint8_t active[1]{};
@@ -12370,21 +12457,32 @@ static bool loadDirectPagedPreset(uint8_t slot,bool announce)
         delay(60);
       }
       return false;
-    },
-    [](float &db){
+    };
+  const auto readMaster=[](float &db){
       uint8_t actual[4]{};
       if(!readDirectCoreValue(0x0550,4,actual))return false;
       db=DspiProtocol::coreVolumeReply(actual);
       return true;
-    },
-    [&](){
+    };
+  const auto verifyDestination=[&](){
       delay(120);
       uint8_t checked[4]{},active[1]{};
       if(!readDirectCoreValue(0x0214,1,active)||active[0]!=slot||
          !readDirectCoreValue(0x0560,4,checked))return false;
       confirmedUser=DspiProtocol::coreVolumeReply(checked);
       return confirmedUser>=-60.01f&&confirmedUser<=0;
-    });
+    };
+  const auto priorMaster=DspiProtocol::coreVolumeReply(master);
+  const bool loaded=profile.layout==DspiProtocol::Layout::V42
+    ? DspiProtocol::guardedFinalPresetLoad(slot,priorMaster,mute[0]!=0,setMute,sendLoad,confirmLoad,
+        [&](uint8_t &recall,float &level){
+          return verifyDestination()&&readDirectCoreValue(0x0218,1,&recall)&&readMaster(level);
+        })
+    : DspiProtocol::guardedPresetLoad(slot,priorMaster,mute[0]!=0,directory[6]==1,
+        [](float db){
+          DspiProtocol::CoreWrite w{};
+          return DspiProtocol::makeCoreVolumeWrite(true,db,w)&&runDirectCoreWrite(w,3);
+        },setMute,sendLoad,confirmLoad,readMaster,verifyDestination);
   invalidateDirectPresetDirectory();
   directPagedReload=true;
   if (!loaded) {
@@ -16636,7 +16734,7 @@ void drawStatusScreen()
   drawFontCentredGlowColour(FontMedium, rowY, remote,
                             bleConnected ? uiAccent() : uiDimText());
   rowY += 31;
-  drawFontCentredGlow(FontMedium, rowY, "v1.6.1");
+  drawFontCentredGlow(FontMedium, rowY, DSPI_FRONT_PANEL_VERSION_LABEL);
   if (mediaPlayerPoc.mounted()) {
     rowY += 31;
     drawFontCentredGlowColour(FontMedium, rowY, "SD card mounted", uiAccent());
@@ -17272,7 +17370,12 @@ void applyEdit()
     } else if (pagedLimit) {
       using DspiProtocol::MasterLimitResult;
       const auto result=applyDirectMasterLimit(editFloat);
-      ok=result==MasterLimitResult::Saved;
+      ok=result==MasterLimitResult::Saved||result==MasterLimitResult::Applied||
+         result==MasterLimitResult::Pending||result==MasterLimitResult::WaitingForSilence;
+      if(result==MasterLimitResult::Applied) successText="Limit applied";
+      else if(result==MasterLimitResult::Pending) successText="Limit applied - save pending";
+      else if(result==MasterLimitResult::WaitingForSilence) successText="Limit applied - waits for silence";
+      else if(result==MasterLimitResult::AutosaveFailed) failureText="Limit applied - autosave failed";
       if(result==MasterLimitResult::Unavailable) failureText="Limit read unavailable";
       else if(result==MasterLimitResult::MuteUnconfirmed) failureText="Mute not confirmed";
       else if(result==MasterLimitResult::SaveUnconfirmed) failureText="Limit not confirmed";
@@ -17311,8 +17414,8 @@ void applyEdit()
             ? "Limit failed - muted" : "Limit recovery error";
       }
     }
-    successText = mediaSessionPresent ? "Limit saved - music stopped"
-                                      : "Global limit saved";
+    if(successText=="Applied")successText = mediaSessionPresent ? "Limit saved - music stopped"
+                                                               : "Global limit saved";
   } else if (menuPage == PAGE_MEDIA_SETTINGS) {
     mediaSeekStepIndex = (uint8_t)constrain(editInt, 0, 2);
     markDeferredPreference(PREF_DIRTY_PANEL_SETTINGS);
@@ -17922,10 +18025,10 @@ void changeInput(int direction)
 {
   if (directCoreUsable()) {
     uint8_t current[1]{};
-    if (!readDirectCoreValue(0x0310,1,current) || current[0]>7) {showToast("DSPi busy");return;}
+    if (!readDirectCoreValue(0x0310,1,current) || current[0]>directPagedProfile.lastSource()) {showToast("DSPi busy");return;}
     refreshDirectInputOptions();
     if (!directCoreUsable()) {showToast("DSPi busy");return;}
-    const auto target = DspiProtocol::coreNextSource(current[0],direction,directInputMask);
+    const auto target = DspiProtocol::coreNextSource(current[0],direction,directInputMask,directPagedProfile.lastSource());
     if (target==current[0]) showToast("Only one input");
     else {
       if (mediaPlayerPoc.active() || mediaPlaybackSuspended || mediaCurrentPath[0] ||
@@ -22080,7 +22183,7 @@ void serviceWifiTransfer()
 void printHelp()
 {
   Serial.println();
-  Serial.println("DSPi ESP32 Control Panel v1.6.1");
+  Serial.println("DSPi ESP32 Control Panel " DSPI_FRONT_PANEL_VERSION_LABEL);
   Serial.println("Media build: native 44.1/48 kHz + Wi-Fi Music Transfer + verified 30 MHz shared SD path");
   Serial.println("u/d = navigate (volume on home), </> = left/right");
   Serial.println("+/- = User Volume");

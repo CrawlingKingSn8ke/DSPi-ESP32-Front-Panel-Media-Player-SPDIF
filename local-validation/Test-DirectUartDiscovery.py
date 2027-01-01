@@ -70,6 +70,11 @@ static void showMediaVolumeOverlay(){}
 struct UartFrame {uint8_t type,status;uint16_t length;uint8_t payload[172];};
 static std::vector<WireRequest> requests;
 static int device=0;
+static bool finalFirmware=false;
+static bool finalLimitQueued=false;
+static bool finalOtherPending=false, finalHold=false, finalSaveFails=false;
+static unsigned finalStoreRequests=0, finalSaveCount=0, finalSaveDue=0;
+static uint8_t finalSaveError=0;
 static bool notification=true;
 static bool busy=false;
 static bool applyWrite=true;
@@ -143,8 +148,13 @@ void dspiSendRequest(bool get,uint8_t op,uint16_t value,uint16_t index,const uin
   if(!get){
     assert(device==1);
     if(op==0x61 && index==0x0500 && length==1 && data) {if(applyWrite)muteState=data[0];}
-    else if(op==0x50 && index==0x0500 && length==4 && data) memcpy(&masterDb,data,4);
+    else if(op==0x50 && index==0x0500 && length==4 && data) {memcpy(&masterDb,data,4);if(finalFirmware)finalLimitQueued=true;}
     else if(op==0x51 && index==0x0500 && length==1 && data) {assert(muteState==1);masterMode=data[0];}
+    else if(finalFirmware&&op==0x22&&index==0x0200&&!value&&!length&&!data) {
+      assert(!finalOtherPending&&!finalHold&&finalLimitQueued);
+      ++finalStoreRequests;
+      finalSaveDue=now+160;
+    }
     else if(op==0x52 && index==0x0500 && value==0 && length==0 && !data) {
       assert(muteState==1 && masterMode==0);savedMasterDb=masterDb;++masterSaves;
     }
@@ -181,9 +191,9 @@ ReadResult dspiReadFrame(UartFrame &frame,uint16_t){
   }else if(!device&&r.index==2&&r.opcode==0x7f&&r.length==7)
     bytes({1,1,0x16,9,1,6,0});
   else if(device==1&&r.index==0x0100&&r.opcode==0x20&&r.length==7)
-    bytes({1,1,0x17,8,1,7,3});
+    bytes({1,1,0x17,8,1,7,uint8_t(finalFirmware?0:3)});
   else if(device==1&&r.index==0x0200&&r.opcode==0x40&&r.length==16)
-    bytes({38,1,16,8,8,12,0x20,0x17,1,0,0x17,0,0,0,0,0});
+    bytes({uint8_t(finalFirmware?42:38),1,16,8,8,12,uint8_t(finalFirmware?0x3c:0x20),uint8_t(finalFirmware?0x16:0x17),1,0,0x17,0,0,0,0,0});
   else if(device==1&&r.index==0x0100&&r.opcode==0x21)
     bytes({'A','C','6','0','0','B','A','9','E','6','A','6','E','D','6','6'});
   else if(device==1&&r.index==0x0100&&r.opcode==0x40)
@@ -209,7 +219,23 @@ ReadResult dspiReadFrame(UartFrame &frame,uint16_t){
     std::vector<uint8_t> data(4);memcpy(data.data(),&outputDelay,4);bytes(data);
   }
   else if(device==1&&r.index==0x0200&&r.opcode==0x14) bytes({activePreset});
-  else if(device==1&&r.index==0x0200&&r.opcode==0x15) bytes({uint8_t(occupiedPresets),uint8_t(occupiedPresets>>8),0,0,activePreset,0,0});
+  else if(device==1&&r.index==0x0200&&r.opcode==0x15) {
+    if(finalFirmware)bytes({uint8_t(occupiedPresets),uint8_t(occupiedPresets>>8),0,0,activePreset});
+    else bytes({uint8_t(occupiedPresets),uint8_t(occupiedPresets>>8),0,0,activePreset,0,0});
+  }
+  else if(device==1&&finalFirmware&&r.index==0x0300&&r.opcode==0x13)bytes({0xff,3,0xff,1});
+  else if(device==1&&finalFirmware&&r.index==0x0200&&r.opcode==0x21) {
+    if(finalSaveDue&&now>=finalSaveDue){
+      finalSaveDue=0;
+      if(finalSaveFails)finalSaveError=2;
+      else {++finalSaveCount;savedMasterDb=masterDb;finalLimitQueued=false;}
+    }
+    const auto flags=(finalLimitQueued?12:0)|(finalOtherPending?2:0)|
+        (finalHold?16:0)|(finalSaveError?32:0);
+    bytes({uint8_t(flags),0,finalSaveError,uint8_t(finalLimitQueued?0xff:0),
+           uint8_t(finalSaveCount),0,0,0,
+           uint8_t((finalLimitQueued?0x40:0)|(finalOtherPending?0x08:0)),0,0,0,0,0,0,0});
+  }
   else if(device==1&&r.index==0x0200&&r.opcode==0x13) {
     auto name=std::vector<uint8_t>(32);memcpy(name.data(),presetNames[r.address],32);bytes(name);
   }
@@ -239,7 +265,9 @@ LinkAdmission executePagedLocal(const dspi_request_t &r,uint32_t gen,uint8_t *ou
   if (!r.is_get) {
     if(r.index==0x0500&&r.request==0x61&&r.length==1) muteState=r.payload[0];
     else if(r.index==0x0d00&&r.request==0x56&&r.length==1)btTransportCommand=r.payload[0];
-    else if(r.index==0x0500&&r.request==0x50&&r.length==4) memcpy(&masterDb,r.payload,4);
+    else if(r.index==0x0500&&r.request==0x50&&r.length==4) {
+      memcpy(&masterDb,r.payload,4);if(finalFirmware)finalLimitQueued=true;
+    }
     else if(r.index==0x0500&&r.request==0x51&&r.length==1) {assert(muteState==1);masterMode=r.payload[0];}
     else if(r.index==0x0500&&r.request==0x52&&r.length==0) {assert(muteState==1&&!masterMode);savedMasterDb=masterDb;++masterSaves;}
     else if(r.index==0x0200&&r.request==0x11&&r.length==0) {
@@ -529,6 +557,7 @@ int main(){
   const uint8_t invalid=0;
   assert(!dspiReadDirectControl({false,0x52,1,0x0500,0},rejected,nullptr));
   assert(!dspiReadDirectControl({false,0x52,0,0x0500,1},rejected,&invalid));
+  assert(!dspiReadDirectControl({false,0x22,0,0x0200,0},rejected,nullptr));
   assert(!dspiReadDirectControl({false,0x53,0,0x0500,0},rejected,nullptr));
   assert(rawRequests==rawAfterLimit && masterSaves==2);
   uiView=VIEW_HOME;
@@ -571,7 +600,42 @@ int main(){
   if(!smoothMeters)puts("FAIL: a single zero-peak sample erased both visible meter bars");
   if(!wirelessList)puts("FAIL: Pico Wireless is not using the standard settings list");
   if(!smoothMeters||!wirelessList)return 1;
-  puts("Direct/shared UART: routing, Link overlays, meters, Master Volume save and S/PDIF codec labels PASS");
+  finalFirmware=true;device=1;liveSource=0;dspiInvalidateDirectIdentity();now+=1500;
+  dspiIdentifyDirect();
+  for(unsigned i=0;i<30&&!directCoreUsable();++i){now+=200;serviceDirectPagedStatus();}
+  assert(directCoreUsable() && directPagedProfile.layout==DspiProtocol::Layout::V42);
+  uint8_t finalDirectory[5]{};
+  assert(readDirectCoreValue(0x0215,5,finalDirectory) && finalDirectory[4]==activePreset);
+  assert(!readDirectCoreValue(0x0215,7,finalDirectory));
+  refreshDirectInputOptions();
+  assert((directInputMask&0x300)==0x100); // AirPlay selectable, VBAN not ready.
+  const auto startFinalSave=requests.size();
+  assert(applyDirectMasterLimit(-27)==DspiProtocol::MasterLimitResult::Saved);
+  assert(!finalLimitQueued&&masterDb==-27&&savedMasterDb==-27&&finalStoreRequests==1);
+  masterDb=savedMasterDb; // simulate a restart in Last Used mode
+  assert(refreshDirectMasterLimit()&&directPagedStatus.masterDb==-27);
+  for(size_t i=startFinalSave;i<requests.size();++i) {
+    const auto id=requests[i].index|requests[i].opcode;
+    assert(id==0x0221||id==0x0222||id==0x0550); // Neither old SAVE nor startup configuration.
+  }
+  finalOtherPending=true;
+  assert(applyDirectMasterLimit(-30)==DspiProtocol::MasterLimitResult::WaitingForSilence);
+  assert(finalStoreRequests==1&&savedMasterDb==-27);
+  finalOtherPending=false;finalHold=true;
+  assert(applyDirectMasterLimit(-31)==DspiProtocol::MasterLimitResult::WaitingForSilence);
+  assert(finalStoreRequests==1&&savedMasterDb==-27);
+  finalHold=false;finalSaveFails=true;
+  assert(applyDirectMasterLimit(-32)==DspiProtocol::MasterLimitResult::AutosaveFailed);
+  assert(finalStoreRequests==2&&savedMasterDb==-27);
+  finalSaveFails=false;finalSaveError=0;
+  DspiLink::owns=true;
+  worker.pagedIdentity.wireLayout=42;
+  ++worker.generation;
+  for(unsigned i=0;i<30&&!directCoreUsable();++i){now+=200;serviceDirectPagedStatus();}
+  assert(directCoreUsable()&&directPagedProfile.layout==DspiProtocol::Layout::V42);
+  assert(applyDirectMasterLimit(-33)==DspiProtocol::MasterLimitResult::WaitingForSilence);
+  assert(finalStoreRequests==2&&savedMasterDb==-27);
+  puts("Direct/shared UART: beta3 and final routing, meters, Volume Limit and codec labels PASS");
 }
 """.replace("ROUTE_STATE", sketch[route_start:route_end]).replace(
     "SKETCH_DISCOVERY", sketch[start:end]).replace("NETWORK_SOURCE", network_source).replace(

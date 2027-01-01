@@ -6,6 +6,7 @@
 using namespace DspiLink;
 static HardwareSerial uart;
 static std::atomic<bool> paged{false};
+static std::atomic<bool> finalWire{false};
 static std::atomic<bool> held{false}, releaseRead{false};
 static std::atomic<bool> malformedName{true};
 static std::atomic<unsigned> firstId{0}, v38Headers{0}, invalidWrites{0};
@@ -46,7 +47,7 @@ static void answer(const std::vector<uint8_t> &request) {
   if(id==0x0110) {
     if(paged)data={'D','S','P','i',1,0,13,0,64,0,0,1,0,0,0,0};else status=2;
   }else if(paged){
-    if(id==0x0120)data={1,1,0x17,8,1,7,3};
+    if(id==0x0120)data={1,1,0x17,8,1,7,uint8_t(finalWire?0:3)};
     else if(id==0x0240){data={38,1,16,8,8,12,0x20,0x17,1,0,0x17,0,0,0,0,0};
       if((request[7]|(unsigned(request[8])<<8))==5920)data.resize(5920);
       ++v38Headers;}
@@ -64,7 +65,13 @@ static void answer(const std::vector<uint8_t> &request) {
     else if(id==0x0560||id==0x0310||id==0x0211){}
     else if(id==0x0d56&&!get){}
     else if(id==0x0d57&&get){data.resize(172);data[0]=0x61;data[171]=0x7f;}
+    else if(id==0x0221&&get&&finalWire){data.resize(16);data[8]=0x40;}
+    else if(id==0x0e10&&get&&finalWire){data.resize(24);}
     else status=0x10;
+    if(id==0x0240&&finalWire){
+      data={42,1,16,8,8,12,0x3c,0x16,1,0,0x17,0,0,0,0,0};
+      if((request[7]|(unsigned(request[8])<<8))==5692)data.resize(5692);
+    }
   }else if(id==0x007f)data={1,1,0x16,9,1,6,0};
   else if(id==0x007e){const char serial[]="0123456789ABCDEF";data.assign(serial,serial+16);}
   else if(id==0x00f9)data={1,1,0,0,0,0,0,0};
@@ -269,5 +276,20 @@ int main(){
   },3500) || invalidWrites) {puts("FAIL bench stale write on replacement");return 1;}
   requestStop();
   if(!waitUntil([]{return finishTransportStop();},2000))return 1;
-  puts("Actual Link worker: V38 snapshot, network controls, Bluetooth metadata/control and legacy reconnect PASS");
+  finalWire=true;paged=true;
+  if(!beginTransport(uart,true)||!waitUntil([]{
+       const auto s=transportStatus();return s.present&&s.pagedIdentityKnown&&s.pagedIdentity.wireLayout==42;
+     },3500)){puts("FAIL final Link discovery");return 1;}
+  const auto finalGeneration=transportStatus().generation;
+  if(executePagedLocal({true,0x21,0,0x0200,16,nullptr},finalGeneration,bt,sizeof(bt),local)
+         !=LinkAdmission::Accepted||local.length!=16||bt[8]!=0x40){
+    puts("FAIL final Save State through UART worker");return 1;
+  }
+  request.request={true,0x10,11,0x0e02,24,nullptr};
+  if(submit(request,ticket)!=LinkAdmission::Accepted){puts("FAIL final Channel Link Table read");return 1;}
+  request.request={true,0x40,0,0x0202,5920,nullptr};
+  if(submit(request,ticket)!=LinkAdmission::Invalid){puts("FAIL final accepted beta3 bulk length");return 1;}
+  requestStop();
+  if(!waitUntil([]{return finishTransportStop();},2000))return 1;
+  puts("Actual Link worker: V38/V42, final Save State and native link reads, beta3 controls, and legacy reconnect PASS");
 }
